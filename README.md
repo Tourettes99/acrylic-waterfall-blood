@@ -2,6 +2,19 @@
 
 An interactive full-screen acrylic paint pouring waterfall simulation whose **fluid physics engine AND compressed H.264 `.mp4` screen recorder** are both written from scratch in **Blood (`v0.0.25`)**, compiled to a standalone **~190 KB WebAssembly** module (`wasm32-unknown-unknown`, zero imports, zero external encoder libraries), and rendered through a glossy **WebGL2** clearcoat shader.
 
+## 2-Minute Fluid Demo Video
+
+[![Acrylic Waterfall 2-minute HD demo preview](./media/preview.jpg)](./media/acrylic-waterfall-demo.mp4)
+
+**[▶ Watch / Download full 2-minute HD demo (`media/acrylic-waterfall-demo.mp4`)](./media/acrylic-waterfall-demo.mp4)** — `1280×720` · `30 fps` · `H.264 (BT.709)` · `15.41 MB` · captured live from the Blood WASM `320×192` engine & WebGL2 clearcoat shader:
+
+- **`0:00`** — **Ocean Abyss** · Stir & Silicone Torch Cells
+- **`0:20`** — **Molten Obsidian** · Swirl Vortices & Copper Marble
+- **`0:40`** — **Sunset Coral** · Palette Knife Scraping & Ridges
+- **`1:00`** — **Iridescent Galaxy** · Concentric Dirty Pour Rings
+- **`1:20`** — **Botanical Jade** · Diagonal Knife Ribbons & Swirl
+- **`1:40`** — **Nordic Frost** · Custom Metallic Gold Pour Finale
+
 ## Architecture
 
 - **`engine/`** — Pure Blood core (`package.blood`, `lib.blood`, `h264_cavlc.blood`, `mp4_recorder.blood`, `paint_tests.blood`)
