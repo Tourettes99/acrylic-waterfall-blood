@@ -4,9 +4,9 @@ An interactive full-screen acrylic paint pouring waterfall simulation whose **fl
 
 ## 2-Minute Fluid Demo Video
 
-[![Acrylic Waterfall 2-minute HD demo preview](./media/preview.jpg)](./media/acrylic-waterfall-demo.mp4)
+[![Acrylic Waterfall 2-minute demo preview](./media/preview.jpg)](./media/acrylic-waterfall-demo.mp4)
 
-**[▶ Watch / Download full 2-minute HD demo (`media/acrylic-waterfall-demo.mp4`)](./media/acrylic-waterfall-demo.mp4)** — `1280×720` · `30 fps` · `H.264 (BT.709)` · `15.41 MB` · captured live from the Blood WASM `320×192` engine & WebGL2 clearcoat shader:
+**[▶ Watch / Download full 2-minute demo (`media/acrylic-waterfall-demo.mp4`)](./media/acrylic-waterfall-demo.mp4)** — `960×540` qHD · `30 fps` · `H.264 (BT.709)` · `7.51 MB` · captured live from the Blood WASM `320×192` engine & WebGL2 clearcoat shader:
 
 - **`0:00`** — **Ocean Abyss** · Stir & Silicone Torch Cells
 - **`0:20`** — **Molten Obsidian** · Swirl Vortices & Copper Marble
