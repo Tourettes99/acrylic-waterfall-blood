@@ -1,0 +1,979 @@
+// Blood Acrylic Paint Pouring Waterfall Engine (Optimized Fused-Pass Edition)
+// Compiles to both native (for blood test) and wasm32-unknown-unknown cdylib (for WebGL2).
+
+// Plane layout inside flat state: [f32] of length w * h * 24:
+//   0: u      1: v      2: u2     3: v2
+//   4: div    5: p
+//   6: r      7: g      8: b
+//   9: r2    10: g2    11: b2
+//  12: h     13: h2
+//  14: cell  15: cell2
+//  16: sheen 17: sheen2
+//  18: ur    19: ug    20: ub
+//  21: ur2   22: ug2   23: ub2
+
+priv const PLANE_U: u64 = 0
+priv const PLANE_V: u64 = 1
+priv const PLANE_U2: u64 = 2
+priv const PLANE_V2: u64 = 3
+priv const PLANE_DIV: u64 = 4
+priv const PLANE_P: u64 = 5
+priv const PLANE_R: u64 = 6
+priv const PLANE_G: u64 = 7
+priv const PLANE_B: u64 = 8
+priv const PLANE_R2: u64 = 9
+priv const PLANE_G2: u64 = 10
+priv const PLANE_B2: u64 = 11
+priv const PLANE_H: u64 = 12
+priv const PLANE_H2: u64 = 13
+priv const PLANE_CELL: u64 = 14
+priv const PLANE_CELL2: u64 = 15
+priv const PLANE_SHEEN: u64 = 16
+priv const PLANE_SHEEN2: u64 = 17
+priv const PLANE_UR: u64 = 18
+priv const PLANE_UG: u64 = 19
+priv const PLANE_UB: u64 = 20
+priv const PLANE_UR2: u64 = 21
+priv const PLANE_UG2: u64 = 22
+priv const PLANE_UB2: u64 = 23
+
+priv const NUM_PLANES: u64 = 24
+
+@derive(Copy)
+priv struct ColorStop {
+    r: f32
+    g: f32
+    b: f32
+    sheen: f32
+}
+
+@overflow(wrap)
+priv fn hash_u32(x: u32) -> u32 {
+    let v: u32 = x
+    v = v ^ (v >> 16)
+    v = v * 0x7feb352d
+    v = v ^ (v >> 15)
+    v = v * 0x846ca68b
+    v = v ^ (v >> 16)
+    v
+}
+
+@overflow(wrap)
+priv fn mix_seed(a: u32, b: u32, c: u32) -> u32 {
+    hash_u32((a * 2654435761) ^ (b * 2246822519) ^ (c * 3266489917))
+}
+
+priv fn hash01(seed: u32) -> f32 {
+    let h = hash_u32(seed) & 0x00ffffff
+    h.to_f32() / 16777215.0
+}
+
+priv fn clamp01(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn clamp_range(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+priv fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = clamp01((x - e0) / (e1 - e0))
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn sharpen01(val: f32, amount: f32) -> f32 {
+    let c = clamp01(val)
+    let s = c * c * (3.0 - 2.0 * c)
+    c + (s - c) * amount
+}
+
+priv fn palette_stop(palette_id: i32, idx: i32) -> ColorStop {
+    let pid = palette_id - (palette_id / 6) * 6
+    let k = if idx < 0 { 0 } else if idx > 5 { idx - (idx / 6) * 6 } else { idx }
+    if pid == 1 {
+        if k == 0 { ColorStop { r: 0.045, g: 0.042, b: 0.052, sheen: 0.16 } }
+        else if k == 1 { ColorStop { r: 0.16, g: 0.11, b: 0.08, sheen: 0.36 } }
+        else if k == 2 { ColorStop { r: 0.56, g: 0.30, b: 0.14, sheen: 0.78 } }
+        else if k == 3 { ColorStop { r: 0.84, g: 0.65, b: 0.30, sheen: 0.98 } }
+        else if k == 4 { ColorStop { r: 0.90, g: 0.84, b: 0.72, sheen: 0.58 } }
+        else { ColorStop { r: 0.34, g: 0.21, b: 0.11, sheen: 0.74 } }
+    } else if pid == 2 {
+        if k == 0 { ColorStop { r: 0.17, g: 0.07, b: 0.18, sheen: 0.22 } }
+        else if k == 1 { ColorStop { r: 0.56, g: 0.16, b: 0.29, sheen: 0.38 } }
+        else if k == 2 { ColorStop { r: 0.82, g: 0.34, b: 0.27, sheen: 0.32 } }
+        else if k == 3 { ColorStop { r: 0.92, g: 0.61, b: 0.44, sheen: 0.65 } }
+        else if k == 4 { ColorStop { r: 0.93, g: 0.83, b: 0.78, sheen: 0.82 } }
+        else { ColorStop { r: 0.78, g: 0.52, b: 0.50, sheen: 0.96 } }
+    } else if pid == 3 {
+        if k == 0 { ColorStop { r: 0.04, g: 0.04, b: 0.13, sheen: 0.24 } }
+        else if k == 1 { ColorStop { r: 0.18, g: 0.10, b: 0.38, sheen: 0.50 } }
+        else if k == 2 { ColorStop { r: 0.46, g: 0.20, b: 0.70, sheen: 0.72 } }
+        else if k == 3 { ColorStop { r: 0.14, g: 0.62, b: 0.76, sheen: 0.80 } }
+        else if k == 4 { ColorStop { r: 0.84, g: 0.87, b: 0.94, sheen: 0.96 } }
+        else { ColorStop { r: 0.74, g: 0.30, b: 0.58, sheen: 0.82 } }
+    } else if pid == 4 {
+        if k == 0 { ColorStop { r: 0.035, g: 0.13, b: 0.11, sheen: 0.18 } }
+        else if k == 1 { ColorStop { r: 0.09, g: 0.32, b: 0.25, sheen: 0.32 } }
+        else if k == 2 { ColorStop { r: 0.22, g: 0.54, b: 0.42, sheen: 0.42 } }
+        else if k == 3 { ColorStop { r: 0.60, g: 0.77, b: 0.65, sheen: 0.48 } }
+        else if k == 4 { ColorStop { r: 0.91, g: 0.89, b: 0.82, sheen: 0.58 } }
+        else { ColorStop { r: 0.76, g: 0.63, b: 0.32, sheen: 0.96 } }
+    } else if pid == 5 {
+        if k == 0 { ColorStop { r: 0.08, g: 0.13, b: 0.21, sheen: 0.24 } }
+        else if k == 1 { ColorStop { r: 0.21, g: 0.37, b: 0.52, sheen: 0.42 } }
+        else if k == 2 { ColorStop { r: 0.44, g: 0.66, b: 0.76, sheen: 0.58 } }
+        else if k == 3 { ColorStop { r: 0.75, g: 0.86, b: 0.90, sheen: 0.80 } }
+        else if k == 4 { ColorStop { r: 0.92, g: 0.94, b: 0.96, sheen: 0.92 } }
+        else { ColorStop { r: 0.61, g: 0.69, b: 0.80, sheen: 0.96 } }
+    } else {
+        if k == 0 { ColorStop { r: 0.03, g: 0.08, b: 0.20, sheen: 0.20 } }
+        else if k == 1 { ColorStop { r: 0.04, g: 0.28, b: 0.46, sheen: 0.38 } }
+        else if k == 2 { ColorStop { r: 0.09, g: 0.56, b: 0.62, sheen: 0.50 } }
+        else if k == 3 { ColorStop { r: 0.48, g: 0.79, b: 0.78, sheen: 0.54 } }
+        else if k == 4 { ColorStop { r: 0.88, g: 0.90, b: 0.89, sheen: 0.68 } }
+        else { ColorStop { r: 0.82, g: 0.69, b: 0.42, sheen: 0.96 } }
+    }
+}
+
+priv fn sample_palette(palette_id: i32, t: f32) -> ColorStop {
+    let wrapped = t - std.f32.floor(t)
+    let scaled = wrapped * 6.0
+    let i0 = std.f32.floor(scaled).to_i32()
+    let f = scaled - std.f32.floor(scaled)
+    let band = smoothstep(0.14, 0.86, f)
+    let c0 = palette_stop(palette_id, i0)
+    let c1 = palette_stop(palette_id, i0 + 1)
+    ColorStop {
+        r: lerp(c0.r, c1.r, band)
+        g: lerp(c0.g, c1.g, band)
+        b: lerp(c0.b, c1.b, band)
+        sheen: lerp(c0.sheen, c1.sheen, band)
+    }
+}
+
+priv fn bilerp_at(
+    state: [f32],
+    base: u64,
+    i00: u64,
+    i10: u64,
+    i01: u64,
+    i11: u64,
+    tx: f32,
+    ty: f32
+) -> f32 {
+    let a = state[base + i00]
+    let b = state[base + i10]
+    let c = state[base + i01]
+    let d = state[base + i11]
+    let ab = a + (b - a) * tx
+    let cd = c + (d - c) * tx
+    ab + (cd - ab) * ty
+}
+
+priv fn ribbon_wave(u: f32, v: f32, t: f32, freq: f32) -> f32 {
+    let qx = std.f32.sin((u * 5.8 * freq) + (v * 4.4) - t * 0.34) * 0.16
+        + std.f32.cos((v * 8.2) - (u * 3.1 * freq) + t * 0.27) * 0.12
+    let qy = std.f32.cos((u * 6.5 * freq) - (v * 5.0) + t * 0.41) * 0.14
+    let wu = u + qx
+    let wv = v + qy
+    let w1 = std.f32.sin((wu * 8.5 * freq) + t * 0.45 + std.f32.sin(wv * 6.2 - t * 0.52) * 0.95)
+    let w2 = std.f32.sin((wu * 16.5 * freq) - t * 0.68 + wv * 5.1) * 0.48
+    let w3 = std.f32.cos((wu * 4.1 * freq) + wv * 3.6 + t * 0.29) * 0.72
+    let val = (wu * 2.6 * freq) + w1 * 0.18 + w2 * 0.09 + w3 * 0.15 + wv * 0.38 + t * 0.065
+    val - std.f32.floor(val)
+}
+
+priv fn seed_cell_disk(
+    wu: u64,
+    hu: u64,
+    cx: f32,
+    cy: f32,
+    rad: f32,
+    stretch_y: f32,
+    mut state: [f32]
+) {
+    let n = wu * hu
+    let wf = wu.to_f32()
+    let hf = hu.to_f32()
+    let rx = cx * wf
+    let ry = cy * hf
+    let rr = rad * hf
+    let rr2 = rr * rr
+    let x0 = clamp_range(rx - rr - 2.0, 0.0, wf - 1.0).to_u64()
+    let x1 = clamp_range(rx + rr + 2.0, 0.0, wf - 1.0).to_u64()
+    let y0 = clamp_range(ry - rr / stretch_y - 2.0, 0.0, hf - 1.0).to_u64()
+    let y1 = clamp_range(ry + rr / stretch_y + 2.0, 0.0, hf - 1.0).to_u64()
+    for y in y0..=y1 {
+        let dy = (y.to_f32() - ry) * stretch_y
+        let row = y * wu
+        for x in x0..=x1 {
+            let dx = x.to_f32() - rx
+            let d2 = dx * dx + dy * dy
+            if d2 < rr2 {
+                let dist = std.f32.sqrt(d2)
+                let q = 1.0 - dist / rr
+                let idx = row + x
+                let val = smoothstep(0.06, 0.48, q) * 0.96
+                if val > state[PLANE_CELL * n + idx] {
+                    state[PLANE_CELL * n + idx] = val
+                }
+                let rim = std.f32.exp(-((q - 0.22) * (q - 0.22)) * 22.0)
+                state[PLANE_H * n + idx] = clamp_range(state[PLANE_H * n + idx] + rim * 0.28, 0.10, 1.95)
+                let inv_d = 1.0 / (dist + 0.9)
+                state[PLANE_U * n + idx] = clamp_range(state[PLANE_U * n + idx] + dx * inv_d * q * 0.75, -11.0, 11.0)
+                state[PLANE_V * n + idx] = clamp_range(state[PLANE_V * n + idx] + dy * inv_d * q * 0.75, -11.0, 11.0)
+            }
+        }
+    }
+}
+
+priv fn apply_top_emitter(w: u64, h: u64, dt: f32, mut state: [f32], params: [f32]) {
+    let n = w * h
+    let time = params[0]
+    let flow = clamp_range(params[1], 0.05, 3.0)
+    let cell_density = clamp01(params[3])
+    let freq = clamp_range(params[5], 0.4, 2.5)
+    let palette_id = params[6].to_i32()
+    if params[13] <= 0.5 {
+        return
+    }
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let rows: u64 = if h > 5 { 5 } else { h }
+    let blend_rate = clamp01(dt * 9.0 * flow)
+    let frame_u = params[15].to_u32()
+
+    for y in 0..rows {
+        let yf = y.to_f32() / hf
+        let falloff = 1.0 - (y.to_f32() / rows.to_f32())
+        let alpha = blend_rate * (0.35 + 0.65 * falloff)
+        for x in 0..w {
+            let idx = y * w + x
+            let xf = x.to_f32() / wf
+            let phase = ribbon_wave(xf, yf, time, freq)
+            let c = sample_palette(palette_id, phase)
+            let u_c = sample_palette(palette_id, phase + 0.48)
+
+            let pulse = 0.5 + 0.5 * std.f32.sin(xf * 19.0 * freq - time * 1.25 + std.f32.cos(time * 0.6 + xf * 7.0) * 1.1)
+            let target_h = 0.54 + 0.68 * pulse + c.sheen * 0.28
+
+            let sway = std.f32.sin(xf * 12.0 * freq + time * 1.05) * 1.65
+                + std.f32.cos(xf * 24.0 * freq - time * 1.48) * 0.72
+            let stream_boost = 0.68 + 0.68 * (0.5 + 0.5 * std.f32.sin(xf * 10.5 * freq + time * 0.74))
+            let target_u = sway * (0.72 + 0.28 * falloff)
+            let target_v = (3.1 + 3.9 * stream_boost) * flow
+
+            state[PLANE_U * n + idx] = lerp(state[PLANE_U * n + idx], target_u, alpha * 0.85)
+            state[PLANE_V * n + idx] = lerp(state[PLANE_V * n + idx], target_v, alpha)
+
+            state[PLANE_R * n + idx] = lerp(state[PLANE_R * n + idx], c.r, alpha)
+            state[PLANE_G * n + idx] = lerp(state[PLANE_G * n + idx], c.g, alpha)
+            state[PLANE_B * n + idx] = lerp(state[PLANE_B * n + idx], c.b, alpha)
+            state[PLANE_UR * n + idx] = lerp(state[PLANE_UR * n + idx], u_c.r, alpha)
+            state[PLANE_UG * n + idx] = lerp(state[PLANE_UG * n + idx], u_c.g, alpha)
+            state[PLANE_UB * n + idx] = lerp(state[PLANE_UB * n + idx], u_c.b, alpha)
+            state[PLANE_H * n + idx] = lerp(state[PLANE_H * n + idx], target_h, alpha)
+            state[PLANE_SHEEN * n + idx] = lerp(state[PLANE_SHEEN * n + idx], c.sheen, alpha)
+
+            if y < 2 {
+                state[PLANE_CELL * n + idx] = lerp(state[PLANE_CELL * n + idx], 0.0, alpha * 0.8)
+            }
+        }
+    }
+
+    if cell_density > 0.12 && frame_u % 14 == 0 {
+        let cx = 0.06 + hash01(mix_seed(frame_u, 31, 7)) * 0.88
+        let rad = 0.015 + hash01(mix_seed(frame_u, 59, 13)) * 0.042 * (0.55 + cell_density * 0.65)
+        seed_cell_disk(w, h, cx, 0.045, rad, 0.88, mut state)
+    }
+}
+
+// Fused velocity advection: computes bilinear coordinates ONCE for both u and v
+priv fn advect_uv(w: u64, h: u64, dt: f32, mut state: [f32]) {
+    let n = w * h
+    let ub = PLANE_U * n
+    let vb = PLANE_V * n
+    let u2b = PLANE_U2 * n
+    let v2b = PLANE_V2 * n
+    let scale_x = w.to_f32() * 0.072 * dt
+    let scale_y = h.to_f32() * 0.095 * dt
+    let max_x = (w - 1).to_f32()
+    let max_y = (h - 1).to_f32()
+
+    for y in 0..h {
+        let yf = y.to_f32()
+        let row = y * w
+        for x in 0..w {
+            let idx = row + x
+            let bx = clamp_range(x.to_f32() - state[ub + idx] * scale_x, 0.0, max_x)
+            let by = clamp_range(yf - state[vb + idx] * scale_y, 0.0, max_y)
+            let x0f = std.f32.floor(bx)
+            let y0f = std.f32.floor(by)
+            let x0 = x0f.to_u64()
+            let y0 = y0f.to_u64()
+            let x1 = if x0 + 1 < w { x0 + 1 } else { x0 }
+            let y1 = if y0 + 1 < h { y0 + 1 } else { y0 }
+            let tx = bx - x0f
+            let ty = by - y0f
+            let r0 = y0 * w
+            let r1 = y1 * w
+            let i00 = r0 + x0
+            let i10 = r0 + x1
+            let i01 = r1 + x0
+            let i11 = r1 + x1
+            state[u2b + idx] = clamp_range(bilerp_at(state, ub, i00, i10, i01, i11, tx, ty) * 0.996, -11.0, 11.0)
+            state[v2b + idx] = clamp_range(bilerp_at(state, vb, i00, i10, i01, i11, tx, ty) * 0.996, -11.0, 11.0)
+        }
+    }
+    for i in 0..n {
+        state[ub + i] = state[u2b + i]
+        state[vb + i] = state[v2b + i]
+    }
+}
+
+// Fused scalar+color advection: computes bilinear coordinates ONCE for ALL 9 pigment/surface planes!
+// (~5x fewer floor/clamp/index operations than 9 separate advect_plane calls!)
+priv fn advect_all_pigments(w: u64, h: u64, dt: f32, mut state: [f32]) {
+    let n = w * h
+    let ub = PLANE_U * n
+    let vb = PLANE_V * n
+    let rb = PLANE_R * n
+    let gb = PLANE_G * n
+    let bb = PLANE_B * n
+    let r2b = PLANE_R2 * n
+    let g2b = PLANE_G2 * n
+    let b2b = PLANE_B2 * n
+    let urb = PLANE_UR * n
+    let ugb = PLANE_UG * n
+    let ubb = PLANE_UB * n
+    let ur2b = PLANE_UR2 * n
+    let ug2b = PLANE_UG2 * n
+    let ub2b = PLANE_UB2 * n
+    let hb = PLANE_H * n
+    let h2b = PLANE_H2 * n
+    let cb = PLANE_CELL * n
+    let c2b = PLANE_CELL2 * n
+    let sb = PLANE_SHEEN * n
+    let s2b = PLANE_SHEEN2 * n
+
+    let scale_x = w.to_f32() * 0.072 * dt
+    let scale_y = h.to_f32() * 0.095 * dt
+    let max_x = (w - 1).to_f32()
+    let max_y = (h - 1).to_f32()
+
+    for y in 0..h {
+        let yf = y.to_f32()
+        let row = y * w
+        for x in 0..w {
+            let idx = row + x
+            let bx = clamp_range(x.to_f32() - state[ub + idx] * scale_x, 0.0, max_x)
+            let by = clamp_range(yf - state[vb + idx] * scale_y, 0.0, max_y)
+            let x0f = std.f32.floor(bx)
+            let y0f = std.f32.floor(by)
+            let x0 = x0f.to_u64()
+            let y0 = y0f.to_u64()
+            let x1 = if x0 + 1 < w { x0 + 1 } else { x0 }
+            let y1 = if y0 + 1 < h { y0 + 1 } else { y0 }
+            let tx = bx - x0f
+            let ty = by - y0f
+            let r0 = y0 * w
+            let r1 = y1 * w
+            let i00 = r0 + x0
+            let i10 = r0 + x1
+            let i01 = r1 + x0
+            let i11 = r1 + x1
+
+            state[r2b + idx] = sharpen01(bilerp_at(state, rb, i00, i10, i01, i11, tx, ty), 0.042)
+            state[g2b + idx] = sharpen01(bilerp_at(state, gb, i00, i10, i01, i11, tx, ty), 0.042)
+            state[b2b + idx] = sharpen01(bilerp_at(state, bb, i00, i10, i01, i11, tx, ty), 0.042)
+            state[ur2b + idx] = sharpen01(bilerp_at(state, urb, i00, i10, i01, i11, tx, ty), 0.020)
+            state[ug2b + idx] = sharpen01(bilerp_at(state, ugb, i00, i10, i01, i11, tx, ty), 0.020)
+            state[ub2b + idx] = sharpen01(bilerp_at(state, ubb, i00, i10, i01, i11, tx, ty), 0.020)
+            state[h2b + idx] = clamp_range(bilerp_at(state, hb, i00, i10, i01, i11, tx, ty) * 0.998, 0.10, 1.95)
+            state[c2b + idx] = sharpen01(bilerp_at(state, cb, i00, i10, i01, i11, tx, ty) * 0.998, 0.090)
+            state[s2b + idx] = sharpen01(bilerp_at(state, sb, i00, i10, i01, i11, tx, ty) * 0.999, 0.030)
+        }
+    }
+
+    for i in 0..n {
+        state[rb + i] = state[r2b + i]
+        state[gb + i] = state[g2b + i]
+        state[bb + i] = state[b2b + i]
+        state[urb + i] = state[ur2b + i]
+        state[ugb + i] = state[ug2b + i]
+        state[ubb + i] = state[ub2b + i]
+        state[hb + i] = state[h2b + i]
+        state[cb + i] = state[c2b + i]
+        state[sb + i] = state[s2b + i]
+    }
+}
+
+priv fn project_velocity(w: u64, h: u64, iters: u64, mut state: [f32]) {
+    let n = w * h
+    let u_base = PLANE_U * n
+    let v_base = PLANE_V * n
+    let div_base = PLANE_DIV * n
+    let p_base = PLANE_P * n
+
+    for y in 1..(h - 1) {
+        let row = y * w
+        for x in 1..(w - 1) {
+            let idx = row + x
+            let du = state[u_base + idx + 1] - state[u_base + idx - 1]
+            let dv = state[v_base + idx + w] - state[v_base + idx - w]
+            state[div_base + idx] = -0.5 * (du + dv)
+            state[p_base + idx] = state[p_base + idx] * 0.5
+        }
+    }
+
+    // Gauss-Seidel SOR (omega = 1.45) converges ~2x faster than Jacobi!
+    for _it in 0..iters {
+        for y in 1..(h - 1) {
+            let row = y * w
+            for x in 1..(w - 1) {
+                let idx = row + x
+                let sum = state[p_base + idx - 1]
+                    + state[p_base + idx + 1]
+                    + state[p_base + idx - w]
+                    + state[p_base + idx + w]
+                let gs = (state[div_base + idx] + sum) * 0.25
+                state[p_base + idx] = state[p_base + idx] + (gs - state[p_base + idx]) * 1.45
+            }
+        }
+        let last_row = (h - 1) * w
+        for x in 0..w {
+            state[p_base + last_row + x] = 0.0
+            state[p_base + x] = state[p_base + w + x]
+        }
+        for y in 0..h {
+            let row = y * w
+            state[p_base + row] = state[p_base + row + 1]
+            state[p_base + row + w - 1] = state[p_base + row + w - 2]
+        }
+    }
+
+    for y in 1..(h - 1) {
+        let row = y * w
+        for x in 1..(w - 1) {
+            let idx = row + x
+            let px = 0.5 * (state[p_base + idx + 1] - state[p_base + idx - 1])
+            let py = 0.5 * (state[p_base + idx + w] - state[p_base + idx - w])
+            state[u_base + idx] = clamp_range(state[u_base + idx] - px, -11.0, 11.0)
+            state[v_base + idx] = clamp_range(state[v_base + idx] - py, -11.0, 11.0)
+        }
+    }
+
+    for y in 0..h {
+        let row = y * w
+        state[u_base + row] = std.f32.max(state[u_base + row], 0.0) * 0.5
+        state[u_base + row + w - 1] = std.f32.min(state[u_base + row + w - 1], 0.0) * 0.5
+    }
+}
+
+priv fn apply_vorticity_and_gravity(w: u64, h: u64, dt: f32, mut state: [f32], params: [f32]) {
+    let n = w * h
+    let u_base = PLANE_U * n
+    let v_base = PLANE_V * n
+    let h_base = PLANE_H * n
+    let div_base = PLANE_DIV * n
+    let time = params[0]
+    let flow = clamp_range(params[1], 0.05, 3.0)
+    let visc = clamp01(params[2])
+    let swirl = clamp_range(params[4], 0.0, 2.5)
+    let turb = clamp_range(params[14], 0.0, 2.0)
+
+    for y in 1..(h - 1) {
+        let row = y * w
+        for x in 1..(w - 1) {
+            let idx = row + x
+            let dvdx = state[v_base + idx + 1] - state[v_base + idx - 1]
+            let dudy = state[u_base + idx + w] - state[u_base + idx - w]
+            state[div_base + idx] = std.f32.abs((dvdx - dudy) * 0.5)
+        }
+    }
+
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let vort_k = (2.8 + 4.4 * swirl) * (1.18 - 0.52 * visc) * dt
+    let gravity = 1.55 * flow * dt
+    let drag_base = dt * (0.12 + 0.62 * visc)
+
+    for y in 1..(h - 1) {
+        let row = y * w
+        let yf = y.to_f32() / hf
+        let y_grav = gravity * (0.85 + 0.28 * yf)
+        for x in 1..(w - 1) {
+            let idx = row + x
+            let xf = x.to_f32() / wf
+            let gx = state[div_base + idx + 1] - state[div_base + idx - 1]
+            let gy = state[div_base + idx + w] - state[div_base + idx - w]
+            let mag = std.f32.sqrt(gx * gx + gy * gy) + 0.0001
+            let inv_m = 1.0 / mag
+            let nx = gx * inv_m
+            let ny = gy * inv_m
+            let omega = (state[v_base + idx + 1] - state[v_base + idx - 1]
+                - (state[u_base + idx + w] - state[u_base + idx - w])) * 0.5
+
+            let thick = state[h_base + idx]
+            let vx = state[u_base + idx]
+            let vy = state[v_base + idx]
+            let speed = std.f32.sqrt(vx * vx + vy * vy)
+            let drag = 1.0 - drag_base / (1.0 + speed * 0.30)
+            let shear_grav = y_grav * (0.76 + 0.38 * thick)
+
+            let wave_x = (std.f32.sin(yf * 11.5 - time * 1.15 + xf * 7.0) * 0.95
+                + std.f32.cos(yf * 6.0 + xf * 12.5 - time * 0.85) * 0.55) * turb * dt
+            let wave_y = std.f32.cos(xf * 13.0 + time * 0.78) * 0.35 * turb * dt
+
+            state[u_base + idx] = clamp_range(vx * drag + ny * omega * vort_k + wave_x, -11.0, 11.0)
+            state[v_base + idx] = clamp_range(vy * drag - nx * omega * vort_k + shear_grav + wave_y, -11.0, 11.0)
+        }
+    }
+}
+
+priv fn step_cells_and_relief(w: u64, h: u64, dt: f32, mut state: [f32], params: [f32]) {
+    let n = w * h
+    let cell_base = PLANE_CELL * n
+    let cell2_base = PLANE_CELL2 * n
+    let h_base = PLANE_H * n
+    let h2_base = PLANE_H2 * n
+    let u_base = PLANE_U * n
+    let v_base = PLANE_V * n
+    let r_base = PLANE_R * n
+    let ur_base = PLANE_UR * n
+    let cell_density = clamp01(params[3])
+    let visc = clamp01(params[2])
+    let frame_u = params[15].to_u32()
+    let diff_k = dt * (1.45 - 0.45 * visc)
+    let h_diff_k = dt * (0.36 - 0.22 * visc)
+
+    for y in 1..(h - 1) {
+        let row = y * w
+        for x in 1..(w - 1) {
+            let idx = row + x
+            let c = state[cell_base + idx]
+            let nb = (state[cell_base + idx - 1]
+                + state[cell_base + idx + 1]
+                + state[cell_base + idx - w]
+                + state[cell_base + idx + w]) * 0.25
+
+            let vx = state[u_base + idx]
+            let vy = state[v_base + idx]
+            let contrast = std.f32.abs(state[r_base + idx] - state[ur_base + idx])
+
+            let grow = if c > 0.16 {
+                dt * (0.48 + 0.92 * cell_density + 0.20 * contrast) * (1.0 - c)
+            } else if nb > 0.22 {
+                dt * (0.42 + 0.78 * cell_density) * (nb - 0.12)
+            } else {
+                -dt * 0.05
+            }
+
+            let nc = clamp01(c + grow + (nb - c) * diff_k)
+            state[cell2_base + idx] = nc
+
+            if nc < 0.04 && (vx * vx + vy * vy) > 4.0 && contrast > 0.18 && cell_density > 0.08 {
+                let seed = mix_seed(x.to_u32(), y.to_u32(), frame_u)
+                if hash01(seed) > 1.0 - cell_density * 0.00055 {
+                    state[cell2_base + idx] = 0.64
+                }
+            }
+
+            let cur_h = state[h_base + idx]
+            let h_avg = (state[h_base + idx - 1]
+                + state[h_base + idx + 1]
+                + state[h_base + idx - w]
+                + state[h_base + idx + w]) * 0.25
+            let conv = (state[u_base + idx - 1] - state[u_base + idx + 1])
+                + (state[v_base + idx - w] - state[v_base + idx + w])
+            let d_rim = nc - 0.46
+            let cell_rim = std.f32.exp(-(d_rim * d_rim) * 28.0)
+            state[h2_base + idx] = clamp_range(
+                cur_h + (h_avg - cur_h) * h_diff_k + conv * dt * 0.038 + (cell_rim - 0.07) * dt * 0.12,
+                0.10, 1.95
+            )
+        }
+    }
+
+    for i in 0..n {
+        state[cell_base + i] = state[cell2_base + i]
+        state[h_base + i] = state[h2_base + i]
+    }
+}
+
+@export("paint_state_floats")
+pub fn paint_state_floats(w: i32, h: i32) -> i32 {
+    if w <= 0 || h <= 0 { return 0 }
+    w * h * NUM_PLANES.to_i32()
+}
+
+@export("paint_init")
+pub fn paint_init(w: i32, h: i32, mut state: [f32], mut params: [f32], palette_id: i32) {
+    if w < 8 || h < 8 { return }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let n = wu * hu
+    if state.len() < n * NUM_PLANES { return }
+
+    if params.len() >= 16 {
+        params[0] = 0.0
+        if params[1] <= 0.01 { params[1] = 1.0 }
+        if params[2] <= 0.001 { params[2] = 0.46 }
+        if params[3] <= 0.001 { params[3] = 0.62 }
+        if params[4] <= 0.001 { params[4] = 1.05 }
+        if params[5] <= 0.05 { params[5] = 1.0 }
+        params[6] = palette_id.to_f32()
+        params[13] = 1.0
+        if params[14] <= 0.001 { params[14] = 0.88 }
+        params[15] = 1.0
+    }
+
+    let freq = if params.len() >= 6 && params[5] > 0.1 { params[5] } else { 1.0 }
+    let wf = wu.to_f32()
+    let hf = hu.to_f32()
+
+    for y in 0..hu {
+        let yf = y.to_f32() / hf
+        let row = y * wu
+        for x in 0..wu {
+            let idx = row + x
+            let xf = x.to_f32() / wf
+            let phase = ribbon_wave(xf, yf, 1.35, freq)
+            let fold = std.f32.sin(xf * 10.5 * freq + yf * 7.2) * 0.11
+                + std.f32.cos(yf * 12.5 - xf * 6.0 * freq) * 0.09
+            let c = sample_palette(palette_id, phase + fold)
+            let uc = sample_palette(palette_id, phase + fold + 0.48)
+
+            let ridge = 0.5 + 0.5 * std.f32.sin((phase + fold) * std.f32.TAU * 3.0)
+            let init_h = 0.46 + 0.72 * ridge + c.sheen * 0.22
+            let sway = std.f32.sin(xf * 9.0 * freq + yf * 6.5) * 1.95
+                + std.f32.cos(yf * 8.2 - xf * 5.2) * 1.15
+            let down = 2.6 + 2.8 * (0.5 + 0.5 * std.f32.sin(xf * 10.0 * freq))
+
+            state[PLANE_U * n + idx] = sway
+            state[PLANE_V * n + idx] = down
+            state[PLANE_U2 * n + idx] = 0.0
+            state[PLANE_V2 * n + idx] = 0.0
+            state[PLANE_DIV * n + idx] = 0.0
+            state[PLANE_P * n + idx] = 0.0
+
+            state[PLANE_R * n + idx] = c.r
+            state[PLANE_G * n + idx] = c.g
+            state[PLANE_B * n + idx] = c.b
+            state[PLANE_R2 * n + idx] = c.r
+            state[PLANE_G2 * n + idx] = c.g
+            state[PLANE_B2 * n + idx] = c.b
+
+            state[PLANE_UR * n + idx] = uc.r
+            state[PLANE_UG * n + idx] = uc.g
+            state[PLANE_UB * n + idx] = uc.b
+            state[PLANE_UR2 * n + idx] = uc.r
+            state[PLANE_UG2 * n + idx] = uc.g
+            state[PLANE_UB2 * n + idx] = uc.b
+
+            state[PLANE_H * n + idx] = init_h
+            state[PLANE_H2 * n + idx] = init_h
+            state[PLANE_CELL * n + idx] = 0.0
+            state[PLANE_CELL2 * n + idx] = 0.0
+            state[PLANE_SHEEN * n + idx] = c.sheen
+            state[PLANE_SHEEN2 * n + idx] = c.sheen
+        }
+    }
+
+    for k in 0..38u32 {
+        let cx = 0.06 + hash01(mix_seed(k, 9187, 13)) * 0.88
+        let cy = 0.12 + hash01(mix_seed(k, 4517, 71)) * 0.82
+        let size_pick = hash01(mix_seed(k, 6311, 29))
+        let rad = if size_pick > 0.72 {
+            0.044 + hash01(mix_seed(k, 1777, 5)) * 0.036
+        } else if size_pick > 0.35 {
+            0.024 + hash01(mix_seed(k, 2347, 9)) * 0.018
+        } else {
+            0.012 + hash01(mix_seed(k, 3119, 11)) * 0.011
+        }
+        seed_cell_disk(wu, hu, cx, cy, rad, 0.88, mut state)
+    }
+
+    for m in 0..5u32 {
+        let sx = 0.16 + hash01(mix_seed(m, 5501, 23)) * 0.68
+        let sy = 0.22 + hash01(mix_seed(m, 7703, 41)) * 0.56
+        let sdir = if m % 2 == 0 { 1.0 } else { -1.0 }
+        let sr = 0.14 * hf
+        let sr2 = sr * sr
+        let rx = sx * wf
+        let ry = sy * hf
+        let x0 = clamp_range(rx - sr, 0.0, wf - 1.0).to_u64()
+        let x1 = clamp_range(rx + sr, 0.0, wf - 1.0).to_u64()
+        let y0 = clamp_range(ry - sr, 0.0, hf - 1.0).to_u64()
+        let y1 = clamp_range(ry + sr, 0.0, hf - 1.0).to_u64()
+        for y in y0..=y1 {
+            let dy = y.to_f32() - ry
+            let row = y * wu
+            for x in x0..=x1 {
+                let dx = x.to_f32() - rx
+                let d2 = dx * dx + dy * dy
+                if d2 < sr2 {
+                    let dist = std.f32.sqrt(d2)
+                    let q = 1.0 - dist / sr
+                    let w_g = q * q * (3.0 - 2.0 * q)
+                    let inv_d = 1.0 / (dist + 2.0)
+                    let idx = row + x
+                    state[PLANE_U * n + idx] = clamp_range(state[PLANE_U * n + idx] - dy * inv_d * w_g * 3.8 * sdir, -11.0, 11.0)
+                    state[PLANE_V * n + idx] = clamp_range(state[PLANE_V * n + idx] + dx * inv_d * w_g * 3.8 * sdir, -11.0, 11.0)
+                }
+            }
+        }
+    }
+}
+
+@export("paint_step")
+pub fn paint_step(w: i32, h: i32, dt: f32, mut state: [f32], mut params: [f32]) {
+    if w < 8 || h < 8 || params.len() < 16 { return }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let n = wu * hu
+    if state.len() < n * NUM_PLANES { return }
+    let safe_dt = clamp_range(dt, 0.001, 0.045)
+    params[0] = params[0] + safe_dt
+    params[15] = params[15] + 1.0
+
+    apply_top_emitter(wu, hu, safe_dt, mut state, params)
+    apply_vorticity_and_gravity(wu, hu, safe_dt, mut state, params)
+    // Gauss-Seidel SOR converges ~2x faster than Jacobi: 5 + 3 = 8 iters match prior 8 + 6 quality!
+    project_velocity(wu, hu, 5, mut state)
+    advect_uv(wu, hu, safe_dt, mut state)
+    project_velocity(wu, hu, 3, mut state)
+
+    // Single fused pass over all 9 pigment/surface planes!
+    advect_all_pigments(wu, hu, safe_dt, mut state)
+    step_cells_and_relief(wu, hu, safe_dt, mut state, params)
+}
+
+@export("paint_gesture")
+pub fn paint_gesture(
+    w: i32,
+    h: i32,
+    mode: i32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    radius: f32,
+    strength: f32,
+    mut state: [f32],
+    params: [f32]
+) {
+    if w < 8 || h < 8 || params.len() < 16 { return }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let n = wu * hu
+    if state.len() < n * NUM_PLANES { return }
+
+    let wf = wu.to_f32()
+    let hf = hu.to_f32()
+    let px0 = x0 * wf
+    let py0 = y0 * hf
+    let px1 = x1 * wf
+    let py1 = y1 * hf
+    let mvx = px1 - px0
+    let mvy = py1 - py0
+    let move_len = std.f32.sqrt(mvx * mvx + mvy * mvy)
+    let dir_x = if move_len > 0.01 { mvx / move_len } else { 0.0 }
+    let dir_y = if move_len > 0.01 { mvy / move_len } else { 1.0 }
+    let rad_px = clamp_range(radius * hf, 3.0, hf * 0.45)
+    let r2 = rad_px * rad_px
+    let palette_id = params[6].to_i32()
+    let time = params[0]
+    let custom_active = params[7] > 0.5
+    let str_k = clamp_range(strength, 0.05, 4.0)
+
+    let min_x = clamp_range(std.f32.min(px0, px1) - rad_px - 2.0, 0.0, wf - 1.0).to_u64()
+    let max_x = clamp_range(std.f32.max(px0, px1) + rad_px + 2.0, 0.0, wf - 1.0).to_u64()
+    let min_y = clamp_range(std.f32.min(py0, py1) - rad_px - 2.0, 0.0, hf - 1.0).to_u64()
+    let max_y = clamp_range(std.f32.max(py0, py1) + rad_px + 2.0, 0.0, hf - 1.0).to_u64()
+
+    let seg_len2 = mvx * mvx + mvy * mvy
+
+    for y in min_y..=max_y {
+        let yf = y.to_f32()
+        let row = y * wu
+        for x in min_x..=max_x {
+            let xf = x.to_f32()
+            let t_seg = if seg_len2 > 0.001 {
+                clamp01(((xf - px0) * mvx + (yf - py0) * mvy) / seg_len2)
+            } else {
+                1.0
+            }
+            let cx = px0 + mvx * t_seg
+            let cy = py0 + mvy * t_seg
+            let dx = xf - cx
+            let dy = yf - cy
+            let d2 = dx * dx + dy * dy
+            if d2 >= r2 { continue }
+            let dist = std.f32.sqrt(d2)
+            let q = 1.0 - dist / rad_px
+            let w_g = q * q * (3.0 - 2.0 * q)
+            let idx = row + x
+
+            if mode == 0 {
+                let push = w_g * 0.44 * str_k
+                let inv_d = 1.0 / (dist + 1.5)
+                state[PLANE_U * n + idx] = clamp_range(state[PLANE_U * n + idx] + mvx * push * 0.65 + dx * inv_d * w_g * 0.36, -11.0, 11.0)
+                state[PLANE_V * n + idx] = clamp_range(state[PLANE_V * n + idx] + mvy * push * 0.65 + dy * inv_d * w_g * 0.36, -11.0, 11.0)
+                state[PLANE_H * n + idx] = clamp_range(state[PLANE_H * n + idx] - w_g * 0.04 + (1.0 - q) * q * 0.16, 0.10, 1.95)
+            } else if mode == 1 {
+                let impulse = w_g * 1.18 * str_k
+                state[PLANE_U * n + idx] = clamp_range(state[PLANE_U * n + idx] + mvx * impulse * 0.88, -11.0, 11.0)
+                state[PLANE_V * n + idx] = clamp_range(state[PLANE_V * n + idx] + mvy * impulse * 0.88, -11.0, 11.0)
+                let side_ridge = (1.0 - q) * q * 4.0
+                state[PLANE_H * n + idx] = clamp_range(state[PLANE_H * n + idx] + (side_ridge * 0.18 - q * 0.08) * str_k, 0.10, 1.95)
+                if side_ridge > 0.52 && move_len > 1.2 {
+                    state[PLANE_CELL * n + idx] = clamp01(state[PLANE_CELL * n + idx] + 0.09 * str_k)
+                }
+            } else if mode == 2 {
+                let ring_phase = time * 0.45 + (dist / rad_px) * 1.35 + (cx * 0.015 + cy * 0.012)
+                let c = if custom_active {
+                    let base_c = sample_palette(palette_id, ring_phase)
+                    let mix_t = smoothstep(0.02, 0.62, q)
+                    ColorStop {
+                        r: lerp(base_c.r, clamp01(params[8]), mix_t)
+                        g: lerp(base_c.g, clamp01(params[9]), mix_t)
+                        b: lerp(base_c.b, clamp01(params[10]), mix_t)
+                        sheen: lerp(base_c.sheen, clamp01(params[11]), mix_t)
+                    }
+                } else {
+                    sample_palette(palette_id, ring_phase)
+                }
+                let uc = sample_palette(palette_id, ring_phase + 0.50)
+                let paint_a = clamp01(w_g * 0.82 * str_k)
+                state[PLANE_R * n + idx] = lerp(state[PLANE_R * n + idx], c.r, paint_a)
+                state[PLANE_G * n + idx] = lerp(state[PLANE_G * n + idx], c.g, paint_a)
+                state[PLANE_B * n + idx] = lerp(state[PLANE_B * n + idx], c.b, paint_a)
+                state[PLANE_UR * n + idx] = lerp(state[PLANE_UR * n + idx], uc.r, paint_a * 0.85)
+                state[PLANE_UG * n + idx] = lerp(state[PLANE_UG * n + idx], uc.g, paint_a * 0.85)
+                state[PLANE_UB * n + idx] = lerp(state[PLANE_UB * n + idx], uc.b, paint_a * 0.85)
+                state[PLANE_SHEEN * n + idx] = lerp(state[PLANE_SHEEN * n + idx], c.sheen, paint_a)
+                state[PLANE_CELL * n + idx] = lerp(state[PLANE_CELL * n + idx], 0.0, paint_a * 0.80)
+                state[PLANE_H * n + idx] = clamp_range(state[PLANE_H * n + idx] + w_g * 0.24 * str_k, 0.10, 1.95)
+                let inv_d = 1.0 / (dist + 1.2)
+                let out_f = w_g * 1.45 * str_k
+                state[PLANE_U * n + idx] = clamp_range(state[PLANE_U * n + idx] + dx * inv_d * out_f + mvx * w_g * 0.45, -11.0, 11.0)
+                state[PLANE_V * n + idx] = clamp_range(state[PLANE_V * n + idx] + dy * inv_d * out_f + mvy * w_g * 0.45, -11.0, 11.0)
+            } else if mode == 3 {
+                let spin = w_g * 4.0 * str_k
+                let inv_d = 1.0 / (dist + 1.5)
+                state[PLANE_U * n + idx] = clamp_range(state[PLANE_U * n + idx] - dy * inv_d * spin, -11.0, 11.0)
+                state[PLANE_V * n + idx] = clamp_range(state[PLANE_V * n + idx] + dx * inv_d * spin, -11.0, 11.0)
+                let ripple = std.f32.sin((dist / rad_px) * 14.0 - time * 3.0) * 0.06
+                state[PLANE_H * n + idx] = clamp_range(state[PLANE_H * n + idx] + w_g * ripple, 0.10, 1.95)
+            } else if mode == 4 {
+                let dot_ahead = dx * dir_x + dy * dir_y
+                let scrape_a = clamp01(w_g * 0.68 * str_k)
+                if dot_ahead < 0.0 {
+                    state[PLANE_R * n + idx] = lerp(state[PLANE_R * n + idx], state[PLANE_UR * n + idx], scrape_a * 0.72)
+                    state[PLANE_G * n + idx] = lerp(state[PLANE_G * n + idx], state[PLANE_UG * n + idx], scrape_a * 0.72)
+                    state[PLANE_B * n + idx] = lerp(state[PLANE_B * n + idx], state[PLANE_UB * n + idx], scrape_a * 0.72)
+                    state[PLANE_SHEEN * n + idx] = lerp(state[PLANE_SHEEN * n + idx], 0.85, scrape_a * 0.35)
+                    state[PLANE_H * n + idx] = clamp_range(state[PLANE_H * n + idx] - w_g * 0.28 * str_k, 0.12, 1.95)
+                    state[PLANE_CELL * n + idx] = clamp01(state[PLANE_CELL * n + idx] + w_g * 0.32 * str_k)
+                } else {
+                    state[PLANE_H * n + idx] = clamp_range(state[PLANE_H * n + idx] + w_g * 0.38 * str_k, 0.12, 1.95)
+                }
+                state[PLANE_U * n + idx] = clamp_range(state[PLANE_U * n + idx] + mvx * w_g * 1.45 * str_k, -11.0, 11.0)
+                state[PLANE_V * n + idx] = clamp_range(state[PLANE_V * n + idx] + mvy * w_g * 1.45 * str_k, -11.0, 11.0)
+            }
+        }
+    }
+}
+
+@export("paint_torch")
+pub fn paint_torch(w: i32, h: i32, cx: f32, cy: f32, radius: f32, mut state: [f32], params: [f32]) {
+    if w < 8 || h < 8 || params.len() < 16 { return }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let n = wu * hu
+    if state.len() < n * NUM_PLANES { return }
+    let wf = wu.to_f32()
+    let hf = hu.to_f32()
+    let count: u32 = if radius >= 1.2 { 44 } else { 15 }
+    let frame_u = params[15].to_u32()
+
+    for k in 0..count {
+        let ang = hash01(mix_seed(frame_u, k, 37)) * std.f32.TAU
+        let rr_off = std.f32.sqrt(hash01(mix_seed(frame_u, k, 83))) * radius
+        let px = if radius >= 1.2 {
+            0.05 + hash01(mix_seed(frame_u, k, 149)) * 0.90
+        } else {
+            clamp_range(cx + std.f32.cos(ang) * rr_off * (hf / wf), 0.02, 0.98)
+        }
+        let py = if radius >= 1.2 {
+            0.08 + hash01(mix_seed(frame_u, k, 211)) * 0.86
+        } else {
+            clamp_range(cy + std.f32.sin(ang) * rr_off, 0.02, 0.98)
+        }
+        let pick = hash01(mix_seed(frame_u, k, 307))
+        let cell_r = if pick > 0.68 {
+            0.040 + hash01(mix_seed(frame_u, k, 409)) * 0.036
+        } else if pick > 0.30 {
+            0.022 + hash01(mix_seed(frame_u, k, 503)) * 0.018
+        } else {
+            0.011 + hash01(mix_seed(frame_u, k, 617)) * 0.010
+        }
+        seed_cell_disk(wu, hu, px, py, cell_r, 0.92, mut state)
+    }
+}
+
+@export("paint_render")
+pub fn paint_render(w: i32, h: i32, state: [f32], params: [f32], mut rgba: [u8], mut meta: [u8]) {
+    if w <= 0 || h <= 0 { return }
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let n = wu * hu
+    if state.len() < n * NUM_PLANES || rgba.len() < n * 4 || meta.len() < n * 4 { return }
+    let palette_id = if params.len() >= 7 { params[6].to_i32() } else { 0 }
+    let rim_col = palette_stop(palette_id, 5)
+    let rb = PLANE_R * n
+    let gb = PLANE_G * n
+    let bb = PLANE_B * n
+    let urb = PLANE_UR * n
+    let ugb = PLANE_UG * n
+    let ubb = PLANE_UB * n
+    let hb = PLANE_H * n
+    let cb = PLANE_CELL * n
+    let sb = PLANE_SHEEN * n
+    let ub = PLANE_U * n
+    let vb = PLANE_V * n
+
+    for i in 0..n {
+        let cell = clamp01(state[cb + i])
+        let reveal = smoothstep(0.32, 0.72, cell)
+        let d_rim = cell - 0.44
+        let rim = std.f32.exp(-(d_rim * d_rim) * 30.0)
+        let rim_m = rim * 0.56
+
+        let cr = clamp01(lerp(lerp(state[rb + i], state[urb + i], reveal), rim_col.r, rim_m))
+        let cg = clamp01(lerp(lerp(state[gb + i], state[ugb + i], reveal), rim_col.g, rim_m))
+        let cb_v = clamp01(lerp(lerp(state[bb + i], state[ubb + i], reveal), rim_col.b, rim_m))
+
+        let p4 = i * 4
+        rgba[p4] = (cr * 255.0).to_u8()
+        rgba[p4 + 1] = (cg * 255.0).to_u8()
+        rgba[p4 + 2] = (cb_v * 255.0).to_u8()
+        rgba[p4 + 3] = 255
+
+        let thick = clamp01(state[hb + i] * 0.51282)
+        let sheen = clamp01(state[sb + i] + rim * 0.48)
+        let vx = state[ub + i]
+        let vy = state[vb + i]
+        let speed = clamp01(std.f32.sqrt(vx * vx + vy * vy) * 0.1)
+
+        meta[p4] = (thick * 255.0).to_u8()
+        meta[p4 + 1] = (clamp01(rim) * 255.0).to_u8()
+        meta[p4 + 2] = (sheen * 255.0).to_u8()
+        meta[p4 + 3] = (speed * 255.0).to_u8()
+    }
+}

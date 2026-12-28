@@ -1,0 +1,7 @@
+# Blood compiler local store/cache
+engine/.blood/
+.blood/
+*.tmp
+*.rgb
+*.mp4
+*.png

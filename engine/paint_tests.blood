@@ -1,0 +1,102 @@
+test "state buffer sizing matches 24 planes" {
+    assert paint_state_floats(64, 48) == 64 * 48 * 24
+    assert paint_state_floats(0, 48) == 0
+}
+
+test "init populates finite colors thickness and downward waterfall velocity" {
+    let w: i32 = 48
+    let h: i32 = 32
+    let n = (w * h).to_u64()
+    let state = Vec.filled<f32>(paint_state_floats(w, h).to_u64(), 0.0)
+    let params = Vec.filled<f32>(32, 0.0)
+    paint_init(w, h, mut state.items.slice_mut(0, state.len()), mut params.items.slice_mut(0, params.len()), 0)
+
+    let rgba = Vec.filled<u8>(n * 4, 0)
+    let meta = Vec.filled<u8>(n * 4, 0)
+    paint_render(w, h, state.view_of(), params.view_of(), mut rgba.items.slice_mut(0, rgba.len()), mut meta.items.slice_mut(0, meta.len()))
+
+    assert rgba[3] == 255
+    assert meta[0] > 0
+    let avg_v = state[(n + 24)]
+    assert avg_v > 0.5
+}
+
+test "step advances simulation cleanly with zero NaNs and responsive gestures" {
+    let w: i32 = 48
+    let h: i32 = 32
+    let n = (w * h).to_u64()
+    let state = Vec.filled<f32>(paint_state_floats(w, h).to_u64(), 0.0)
+    let params = Vec.filled<f32>(32, 0.0)
+    paint_init(w, h, mut state.items.slice_mut(0, state.len()), mut params.items.slice_mut(0, params.len()), 1)
+
+    paint_gesture(w, h, 1, 0.2, 0.3, 0.8, 0.6, 0.14, 1.4, mut state.items.slice_mut(0, state.len()), params.view_of())
+    paint_gesture(w, h, 2, 0.5, 0.5, 0.5, 0.5, 0.12, 1.2, mut state.items.slice_mut(0, state.len()), params.view_of())
+    paint_gesture(w, h, 3, 0.4, 0.4, 0.45, 0.45, 0.18, 1.2, mut state.items.slice_mut(0, state.len()), params.view_of())
+    paint_gesture(w, h, 4, 0.2, 0.7, 0.8, 0.7, 0.10, 1.0, mut state.items.slice_mut(0, state.len()), params.view_of())
+    paint_torch(w, h, 0.5, 0.5, 0.25, mut state.items.slice_mut(0, state.len()), params.view_of())
+
+    for _s in 0..8 {
+        paint_step(w, h, 0.016, mut state.items.slice_mut(0, state.len()), mut params.items.slice_mut(0, params.len()))
+    }
+
+    assert params[0] > 0.1
+    assert params[15] >= 9.0
+    for i in 0..state.len() {
+        assert std.f32.is_finite(state[i])
+    }
+
+    let rgba = Vec.filled<u8>(n * 4, 0)
+    let meta = Vec.filled<u8>(n * 4, 0)
+    paint_render(w, h, state.view_of(), params.view_of(), mut rgba.items.slice_mut(0, rgba.len()), mut meta.items.slice_mut(0, meta.len()))
+    assert rgba[n * 4 - 1] == 255
+}
+
+test "compressed H.264 CAVLC MP4 recorder shrinks acrylic frames dramatically" {
+    let w: i32 = 64
+    let h: i32 = 64
+    let n = (w * h).to_u64()
+    let rec_buf = Vec.filled<u8>(65536, 0)
+    let rec_meta = Vec.filled<u32>(16, 0)
+    let rec_sizes = Vec.filled<u32>(8, 0)
+    let rec_offsets = Vec.filled<u32>(8, 0)
+    let rec_sync = Vec.filled<u32>(8, 0)
+
+    let ok = mp4_begin(w, h, 60, 26, 60, 8, mut rec_buf.items.slice_mut(0, rec_buf.len()), mut rec_meta.items.slice_mut(0, rec_meta.len()))
+    assert ok == 1
+
+    let frame = Vec.filled<u8>(n * 4, 0)
+    for f in 0..3u64 {
+        for y in 0..h.to_u64() {
+            for x in 0..w.to_u64() {
+                let i = y * w.to_u64() + x
+                frame[i * 4] = ((x * 3 + f * 12) % 256).to_u8()
+                frame[i * 4 + 1] = ((y * 3 + 40) % 256).to_u8()
+                frame[i * 4 + 2] = 190
+                frame[i * 4 + 3] = 255
+            }
+        }
+        let fc = mp4_add_frame(
+            frame.view_of(),
+            0,
+            mut rec_buf.items.slice_mut(0, rec_buf.len()),
+            mut rec_meta.items.slice_mut(0, rec_meta.len()),
+            mut rec_sizes.items.slice_mut(0, rec_sizes.len()),
+            mut rec_offsets.items.slice_mut(0, rec_offsets.len()),
+            mut rec_sync.items.slice_mut(0, rec_sync.len())
+        )
+        assert fc == (f + 1).to_i32()
+    }
+
+    let total = mp4_finish(
+        mut rec_buf.items.slice_mut(0, rec_buf.len()),
+        mut rec_meta.items.slice_mut(0, rec_meta.len()),
+        rec_sizes.view_of(),
+        rec_offsets.view_of(),
+        rec_sync.view_of()
+    )
+    assert total > 300
+    // Uncompressed 64x64 YUV420p would be > 18,432 bytes for 3 frames!
+    assert total < 8000
+    assert rec_buf[4] == 102 && rec_buf[5] == 116 && rec_buf[6] == 121 && rec_buf[7] == 112
+    assert rec_buf[rec_offsets[0].to_u64() + 4] == 0x65
+}

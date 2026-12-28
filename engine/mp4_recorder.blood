@@ -1,0 +1,1041 @@
+// Pure-Blood High-Quality Compressed H.264 (Constrained Baseline avc1) + ISO BMFF MP4 Recorder
+// Quality features:
+//   - I_16x16 intra prediction: DC, Vertical, Horizontal, AND Plane (mode 3) for silky diagonal gradients
+//   - Chroma 8x8 prediction: DC, Horizontal, Vertical, AND Plane (mode 3)
+//   - H.264 in-loop deblocking filter ENABLED (disable_deblocking_filter_idc = 0)
+//   - Chroma QP boost (chroma_qp_index_offset = -4) for crisp edges with minimal color bleed
+//   - Exact BT.709 RGB->YCbCr conversion + SPS VUI & MP4 colr(nclx) BT.709 color tagging
+//   - Full 4x4 integer DCT, 4x4/2x2 Hadamard, quantization, ZigZag & CAVLC entropy coding
+//   - ISO BMFF muxer (ftyp / mdat / moov: avcC, colr, stts, stss, stsc, stsz, stco)
+
+priv fn blk_x(blk: u64) -> u64 {
+    ((blk & 1) | ((blk >> 1) & 2)) * 4
+}
+
+priv fn blk_y(blk: u64) -> u64 {
+    (((blk >> 1) & 1) | ((blk >> 2) & 2)) * 4
+}
+
+priv fn write_u32_be_arr(mut buf: [u8], pos: u64, val: u32) {
+    buf[pos] = ((val >> 24) & 0xff).to_u8()
+    buf[pos + 1] = ((val >> 16) & 0xff).to_u8()
+    buf[pos + 2] = ((val >> 8) & 0xff).to_u8()
+    buf[pos + 3] = (val & 0xff).to_u8()
+}
+
+priv fn push_u16_be(mut v: Vec<u8>, val: u32) {
+    v.push(((val >> 8) & 0xff).to_u8())
+    v.push((val & 0xff).to_u8())
+}
+
+priv fn push_u32_be(mut v: Vec<u8>, val: u32) {
+    v.push(((val >> 24) & 0xff).to_u8())
+    v.push(((val >> 16) & 0xff).to_u8())
+    v.push(((val >> 8) & 0xff).to_u8())
+    v.push((val & 0xff).to_u8())
+}
+
+priv fn push_tag(mut v: Vec<u8>, a: u8, b: u8, c: u8, d: u8) {
+    v.push(a)
+    v.push(b)
+    v.push(c)
+    v.push(d)
+}
+
+priv fn wrap_box(a: u8, b: u8, c: u8, d: u8, payload: [u8]) -> Vec<u8> {
+    let total = 8 + payload.len()
+    let out = Vec.with_capacity<u8>(total)
+    push_u32_be(mut out, total.to_u32())
+    push_tag(mut out, a, b, c, d)
+    for i in 0..payload.len() {
+        out.push(payload[i])
+    }
+    out
+}
+
+priv fn push_vec(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() {
+        dst.push(src[i])
+    }
+}
+
+priv fn build_sps_nal(mb_w: u32, mb_h: u32) -> Vec<u8> {
+    let bw = bw_new(48)
+    bw_bits(mut bw, 66, 8)    // profile_idc = Baseline (66)
+    bw_bits(mut bw, 0xC0, 8)  // constraint_set0=1, constraint_set1=1
+    bw_bits(mut bw, 31, 8)    // level_idc = 3.1 (supports up to 1280x720@30 / 800x448@60)
+    bw_ue(mut bw, 0)          // seq_parameter_set_id
+    bw_ue(mut bw, 0)          // log2_max_frame_num_minus4 (frame_num = 4 bits)
+    bw_ue(mut bw, 2)          // pic_order_cnt_type = 2
+    bw_ue(mut bw, 1)          // max_num_ref_frames = 1
+    bw_bit(mut bw, 0)         // gaps_in_frame_num_value_allowed_flag
+    bw_ue(mut bw, mb_w - 1)   // pic_width_in_mbs_minus1
+    bw_ue(mut bw, mb_h - 1)   // pic_height_in_map_units_minus1
+    bw_bit(mut bw, 1)         // frame_mbs_only_flag
+    bw_bit(mut bw, 1)         // direct_8x8_inference_flag
+    bw_bit(mut bw, 0)         // frame_cropping_flag
+    // VUI parameters: declare exact BT.709 limited TV range so colors match WebGL2 identically!
+    bw_bit(mut bw, 1)         // vui_parameters_present_flag
+    bw_bit(mut bw, 0)         // aspect_ratio_info_present_flag
+    bw_bit(mut bw, 0)         // overscan_info_present_flag
+    bw_bit(mut bw, 1)         // video_signal_type_present_flag
+    bw_bits(mut bw, 5, 3)     // video_format = unspecified
+    bw_bit(mut bw, 0)         // video_full_range_flag = 0 (TV limited range)
+    bw_bit(mut bw, 1)         // colour_description_present_flag
+    bw_bits(mut bw, 1, 8)     // colour_primaries = BT.709
+    bw_bits(mut bw, 1, 8)     // transfer_characteristics = BT.709
+    bw_bits(mut bw, 1, 8)     // matrix_coefficients = BT.709
+    bw_bit(mut bw, 0)         // chroma_loc_info_present_flag
+    bw_bit(mut bw, 0)         // timing_info_present_flag
+    bw_bit(mut bw, 0)         // nal_hrd_parameters_present_flag
+    bw_bit(mut bw, 0)         // vcl_hrd_parameters_present_flag
+    bw_bit(mut bw, 0)         // pic_struct_present_flag
+    bw_bit(mut bw, 0)         // bitstream_restriction_flag
+    bw_trailing_bits(mut bw)
+    encode_nal_ebsp(0x67, bw.buf.view_of())
+}
+
+priv fn build_pps_nal() -> Vec<u8> {
+    let bw = bw_new(16)
+    bw_ue(mut bw, 0)          // pic_parameter_set_id
+    bw_ue(mut bw, 0)          // seq_parameter_set_id
+    bw_bit(mut bw, 0)         // entropy_coding_mode_flag (CAVLC)
+    bw_bit(mut bw, 0)         // bottom_field_pic_order_in_frame_present_flag
+    bw_ue(mut bw, 0)          // num_slice_groups_minus1
+    bw_ue(mut bw, 0)          // num_ref_idx_l0_default_active_minus1
+    bw_ue(mut bw, 0)          // num_ref_idx_l1_default_active_minus1
+    bw_bit(mut bw, 0)         // weighted_pred_flag
+    bw_bits(mut bw, 0, 2)     // weighted_bipred_idc
+    bw_se(mut bw, 0)          // pic_init_qp_minus26
+    bw_se(mut bw, 0)          // pic_init_qs_minus26
+    bw_se(mut bw, -4)         // chroma_qp_index_offset = -4 (crisp edges, zero chroma bleed!)
+    bw_bit(mut bw, 1)         // deblocking_filter_control_present_flag
+    bw_bit(mut bw, 0)         // constrained_intra_pred_flag
+    bw_bit(mut bw, 0)         // redundant_pic_cnt_present_flag
+    bw_trailing_bits(mut bw)
+    encode_nal_ebsp(0x68, bw.buf.view_of())
+}
+
+priv fn build_moov(
+    w: u32,
+    h: u32,
+    fps: u32,
+    frame_count: u32,
+    sizes: [u32],
+    offsets: [u32],
+    sync_samples: [u32],
+    sync_count: u32
+) -> Vec<u8> {
+    let timescale: u32 = 90000
+    let frame_dur: u32 = timescale / fps
+    let duration: u32 = frame_count * frame_dur
+    let mb_w = w / 16
+    let mb_h = h / 16
+
+    let mvhd_p = Vec.with_capacity<u8>(100)
+    push_u32_be(mut mvhd_p, 0)
+    push_u32_be(mut mvhd_p, 0)
+    push_u32_be(mut mvhd_p, 0)
+    push_u32_be(mut mvhd_p, timescale)
+    push_u32_be(mut mvhd_p, duration)
+    push_u32_be(mut mvhd_p, 0x00010000)
+    push_u16_be(mut mvhd_p, 0x0100)
+    push_u16_be(mut mvhd_p, 0)
+    push_u32_be(mut mvhd_p, 0)
+    push_u32_be(mut mvhd_p, 0)
+    push_u32_be(mut mvhd_p, 0x00010000)
+    push_u32_be(mut mvhd_p, 0)
+    push_u32_be(mut mvhd_p, 0)
+    push_u32_be(mut mvhd_p, 0)
+    push_u32_be(mut mvhd_p, 0x00010000)
+    push_u32_be(mut mvhd_p, 0)
+    push_u32_be(mut mvhd_p, 0)
+    push_u32_be(mut mvhd_p, 0)
+    push_u32_be(mut mvhd_p, 0x40000000)
+    for _i in 0..6 { push_u32_be(mut mvhd_p, 0) }
+    push_u32_be(mut mvhd_p, 2)
+    let mvhd = wrap_box(109, 118, 104, 100, mvhd_p.view_of())
+
+    let tkhd_p = Vec.with_capacity<u8>(84)
+    push_u32_be(mut tkhd_p, 3)
+    push_u32_be(mut tkhd_p, 0)
+    push_u32_be(mut tkhd_p, 0)
+    push_u32_be(mut tkhd_p, 1)
+    push_u32_be(mut tkhd_p, 0)
+    push_u32_be(mut tkhd_p, duration)
+    push_u32_be(mut tkhd_p, 0)
+    push_u32_be(mut tkhd_p, 0)
+    push_u16_be(mut tkhd_p, 0)
+    push_u16_be(mut tkhd_p, 0)
+    push_u16_be(mut tkhd_p, 0)
+    push_u16_be(mut tkhd_p, 0)
+    push_u32_be(mut tkhd_p, 0x00010000)
+    push_u32_be(mut tkhd_p, 0)
+    push_u32_be(mut tkhd_p, 0)
+    push_u32_be(mut tkhd_p, 0)
+    push_u32_be(mut tkhd_p, 0x00010000)
+    push_u32_be(mut tkhd_p, 0)
+    push_u32_be(mut tkhd_p, 0)
+    push_u32_be(mut tkhd_p, 0)
+    push_u32_be(mut tkhd_p, 0x40000000)
+    push_u32_be(mut tkhd_p, w << 16)
+    push_u32_be(mut tkhd_p, h << 16)
+    let tkhd = wrap_box(116, 107, 104, 100, tkhd_p.view_of())
+
+    let mdhd_p = Vec.with_capacity<u8>(24)
+    push_u32_be(mut mdhd_p, 0)
+    push_u32_be(mut mdhd_p, 0)
+    push_u32_be(mut mdhd_p, 0)
+    push_u32_be(mut mdhd_p, timescale)
+    push_u32_be(mut mdhd_p, duration)
+    push_u16_be(mut mdhd_p, 0x55C4)
+    push_u16_be(mut mdhd_p, 0)
+    let mdhd = wrap_box(109, 100, 104, 100, mdhd_p.view_of())
+
+    let hdlr_p = Vec.with_capacity<u8>(48)
+    push_u32_be(mut hdlr_p, 0)
+    push_u32_be(mut hdlr_p, 0)
+    push_tag(mut hdlr_p, 118, 105, 100, 101)
+    push_u32_be(mut hdlr_p, 0)
+    push_u32_be(mut hdlr_p, 0)
+    push_u32_be(mut hdlr_p, 0)
+    let label = "Blood264 HQ"
+    for i in 0..label.len() { hdlr_p.push(label.byte(i)) }
+    hdlr_p.push(0)
+    let hdlr = wrap_box(104, 100, 108, 114, hdlr_p.view_of())
+
+    let vmhd_p = Vec.with_capacity<u8>(12)
+    push_u32_be(mut vmhd_p, 1)
+    push_u16_be(mut vmhd_p, 0)
+    push_u16_be(mut vmhd_p, 0)
+    push_u16_be(mut vmhd_p, 0)
+    push_u16_be(mut vmhd_p, 0)
+    let vmhd = wrap_box(118, 109, 104, 100, vmhd_p.view_of())
+
+    let url_p = Vec.with_capacity<u8>(4)
+    push_u32_be(mut url_p, 1)
+    let url_box = wrap_box(117, 114, 108, 32, url_p.view_of())
+    let dref_p = Vec.with_capacity<u8>(8 + url_box.len())
+    push_u32_be(mut dref_p, 0)
+    push_u32_be(mut dref_p, 1)
+    push_vec(mut dref_p, url_box.view_of())
+    let dref = wrap_box(100, 114, 101, 102, dref_p.view_of())
+    let dinf = wrap_box(100, 105, 110, 102, dref.view_of())
+
+    let sps = build_sps_nal(mb_w, mb_h)
+    let pps = build_pps_nal()
+    let avcc_p = Vec.with_capacity<u8>(32 + sps.len() + pps.len())
+    avcc_p.push(1)
+    avcc_p.push(66)
+    avcc_p.push(0xC0)
+    avcc_p.push(31)
+    avcc_p.push(0xFF)
+    avcc_p.push(0xE1)
+    push_u16_be(mut avcc_p, sps.len().to_u32())
+    push_vec(mut avcc_p, sps.view_of())
+    avcc_p.push(1)
+    push_u16_be(mut avcc_p, pps.len().to_u32())
+    push_vec(mut avcc_p, pps.view_of())
+    let avcc = wrap_box(97, 118, 99, 67, avcc_p.view_of())
+
+    // colr (nclx) box matching SPS VUI BT.709 limited TV range
+    let colr_p = Vec.with_capacity<u8>(11)
+    push_tag(mut colr_p, 110, 99, 108, 120) // "nclx"
+    push_u16_be(mut colr_p, 1) // colour_primaries = BT.709
+    push_u16_be(mut colr_p, 1) // transfer_characteristics = BT.709
+    push_u16_be(mut colr_p, 1) // matrix_coefficients = BT.709
+    colr_p.push(0)             // full_range_flag = 0
+    let colr = wrap_box(99, 111, 108, 114, colr_p.view_of())
+
+    let avc1_p = Vec.with_capacity<u8>(80 + avcc.len() + colr.len())
+    for _i in 0..6 { avc1_p.push(0) }
+    push_u16_be(mut avc1_p, 1)
+    push_u16_be(mut avc1_p, 0)
+    push_u16_be(mut avc1_p, 0)
+    push_u32_be(mut avc1_p, 0)
+    push_u32_be(mut avc1_p, 0)
+    push_u32_be(mut avc1_p, 0)
+    push_u16_be(mut avc1_p, w)
+    push_u16_be(mut avc1_p, h)
+    push_u32_be(mut avc1_p, 0x00480000)
+    push_u32_be(mut avc1_p, 0x00480000)
+    push_u32_be(mut avc1_p, 0)
+    push_u16_be(mut avc1_p, 1)
+    avc1_p.push(11)
+    for i in 0..label.len() { avc1_p.push(label.byte(i)) }
+    for _i in 0..20 { avc1_p.push(0) }
+    push_u16_be(mut avc1_p, 0x0018)
+    push_u16_be(mut avc1_p, 0xFFFF)
+    push_vec(mut avc1_p, avcc.view_of())
+    push_vec(mut avc1_p, colr.view_of())
+    let avc1 = wrap_box(97, 118, 99, 49, avc1_p.view_of())
+
+    let stsd_p = Vec.with_capacity<u8>(8 + avc1.len())
+    push_u32_be(mut stsd_p, 0)
+    push_u32_be(mut stsd_p, 1)
+    push_vec(mut stsd_p, avc1.view_of())
+    let stsd = wrap_box(115, 116, 115, 100, stsd_p.view_of())
+
+    let stts_p = Vec.with_capacity<u8>(16)
+    push_u32_be(mut stts_p, 0)
+    push_u32_be(mut stts_p, 1)
+    push_u32_be(mut stts_p, frame_count)
+    push_u32_be(mut stts_p, frame_dur)
+    let stts = wrap_box(115, 116, 116, 115, stts_p.view_of())
+
+    let stss_p = Vec.with_capacity<u8>(8 + sync_count.to_u64() * 4)
+    push_u32_be(mut stss_p, 0)
+    push_u32_be(mut stss_p, sync_count)
+    for i in 0..sync_count.to_u64() { push_u32_be(mut stss_p, sync_samples[i]) }
+    let stss = wrap_box(115, 116, 115, 115, stss_p.view_of())
+
+    let stsc_p = Vec.with_capacity<u8>(20)
+    push_u32_be(mut stsc_p, 0)
+    push_u32_be(mut stsc_p, 1)
+    push_u32_be(mut stsc_p, 1)
+    push_u32_be(mut stsc_p, 1)
+    push_u32_be(mut stsc_p, 1)
+    let stsc = wrap_box(115, 116, 115, 99, stsc_p.view_of())
+
+    let stsz_p = Vec.with_capacity<u8>(12 + frame_count.to_u64() * 4)
+    push_u32_be(mut stsz_p, 0)
+    push_u32_be(mut stsz_p, 0)
+    push_u32_be(mut stsz_p, frame_count)
+    for i in 0..frame_count.to_u64() { push_u32_be(mut stsz_p, sizes[i]) }
+    let stsz = wrap_box(115, 116, 115, 122, stsz_p.view_of())
+
+    let stco_p = Vec.with_capacity<u8>(8 + frame_count.to_u64() * 4)
+    push_u32_be(mut stco_p, 0)
+    push_u32_be(mut stco_p, frame_count)
+    for i in 0..frame_count.to_u64() { push_u32_be(mut stco_p, offsets[i]) }
+    let stco = wrap_box(115, 116, 99, 111, stco_p.view_of())
+
+    let stbl_p = Vec.with_capacity<u8>(stsd.len() + stts.len() + stss.len() + stsc.len() + stsz.len() + stco.len())
+    push_vec(mut stbl_p, stsd.view_of())
+    push_vec(mut stbl_p, stts.view_of())
+    push_vec(mut stbl_p, stss.view_of())
+    push_vec(mut stbl_p, stsc.view_of())
+    push_vec(mut stbl_p, stsz.view_of())
+    push_vec(mut stbl_p, stco.view_of())
+    let stbl = wrap_box(115, 116, 98, 108, stbl_p.view_of())
+
+    let minf_p = Vec.with_capacity<u8>(vmhd.len() + dinf.len() + stbl.len())
+    push_vec(mut minf_p, vmhd.view_of())
+    push_vec(mut minf_p, dinf.view_of())
+    push_vec(mut minf_p, stbl.view_of())
+    let minf = wrap_box(109, 105, 110, 102, minf_p.view_of())
+
+    let mdia_p = Vec.with_capacity<u8>(mdhd.len() + hdlr.len() + minf.len())
+    push_vec(mut mdia_p, mdhd.view_of())
+    push_vec(mut mdia_p, hdlr.view_of())
+    push_vec(mut mdia_p, minf.view_of())
+    let mdia = wrap_box(109, 100, 105, 97, mdia_p.view_of())
+
+    let trak_p = Vec.with_capacity<u8>(tkhd.len() + mdia.len())
+    push_vec(mut trak_p, tkhd.view_of())
+    push_vec(mut trak_p, mdia.view_of())
+    let trak = wrap_box(116, 114, 97, 107, trak_p.view_of())
+
+    let moov_p = Vec.with_capacity<u8>(mvhd.len() + trak.len())
+    push_vec(mut moov_p, mvhd.view_of())
+    push_vec(mut moov_p, trak.view_of())
+    wrap_box(109, 111, 111, 118, moov_p.view_of())
+}
+
+priv fn compute_nc(nnz: [u8], base: u64, stride: u64, bx: u64, by: u64) -> i32 {
+    let has_l = bx > 0
+    let has_t = by > 0
+    if has_l && has_t {
+        let nl = nnz[base + by * stride + bx - 1].to_i32()
+        let nt = nnz[base + (by - 1) * stride + bx].to_i32()
+        (nl + nt + 1) >> 1
+    } else if has_l {
+        nnz[base + by * stride + bx - 1].to_i32()
+    } else if has_t {
+        nnz[base + (by - 1) * stride + bx].to_i32()
+    } else {
+        0
+    }
+}
+
+priv fn build_i16_pred(
+    rec_y: [u8],
+    w: u64,
+    mx: u64,
+    my: u64,
+    mode: u32,
+    mut pred: [u8]
+) {
+    let bx = mx * 16
+    let by = my * 16
+    if mode == 0 {
+        // Vertical (my > 0)
+        let top_row = (by - 1) * w + bx
+        for y in 0..16u64 {
+            let dr = y * 16
+            for x in 0..16u64 { pred[dr + x] = rec_y[top_row + x] }
+        }
+    } else if mode == 1 {
+        // Horizontal (mx > 0)
+        for y in 0..16u64 {
+            let lv = rec_y[(by + y) * w + bx - 1]
+            let dr = y * 16
+            for x in 0..16u64 { pred[dr + x] = lv }
+        }
+    } else if mode == 3 {
+        // Exact ISO/IEC 14496-10 §8.3.3.4 I_16x16 Plane prediction (mx > 0 && my > 0)
+        let top_row = (by - 1) * w + bx
+        let h_grad: i32 = 0
+        let v_grad: i32 = 0
+        for k in 0..8u64 {
+            let wt = (k + 1).to_i32()
+            h_grad = h_grad + wt * (rec_y[top_row + 8 + k].to_i32() - rec_y[top_row + 6 - k].to_i32())
+            v_grad = v_grad + wt * (rec_y[(by + 8 + k) * w + bx - 1].to_i32() - rec_y[(by + 6 - k) * w + bx - 1].to_i32())
+        }
+        let a = 16 * (rec_y[(by + 15) * w + bx - 1].to_i32() + rec_y[top_row + 15].to_i32())
+        let b = (5 * h_grad + 32) >> 6
+        let c = (5 * v_grad + 32) >> 6
+        for y in 0..16u64 {
+            let base_y = a + c * (y.to_i32() - 7) + 16
+            let dr = y * 16
+            for x in 0..16u64 {
+                pred[dr + x] = clamp_u8_pix((base_y + b * (x.to_i32() - 7)) >> 5)
+            }
+        }
+    } else {
+        // DC
+        let dc_val: u8 = if mx > 0 && my > 0 {
+            let sum: i32 = 0
+            let top_row = (by - 1) * w + bx
+            for i in 0..16u64 {
+                sum = sum + rec_y[top_row + i].to_i32()
+                sum = sum + rec_y[(by + i) * w + bx - 1].to_i32()
+            }
+            ((sum + 16) >> 5).to_u8()
+        } else if mx > 0 {
+            let sum: i32 = 0
+            for i in 0..16u64 { sum = sum + rec_y[(by + i) * w + bx - 1].to_i32() }
+            ((sum + 8) >> 4).to_u8()
+        } else if my > 0 {
+            let sum: i32 = 0
+            let top_row = (by - 1) * w + bx
+            for i in 0..16u64 { sum = sum + rec_y[top_row + i].to_i32() }
+            ((sum + 8) >> 4).to_u8()
+        } else {
+            128
+        }
+        for i in 0..256u64 { pred[i] = dc_val }
+    }
+}
+
+priv fn build_chroma_pred(
+    rec_c: [u8],
+    cw: u64,
+    mx: u64,
+    my: u64,
+    mode: u32,
+    mut pred: [u8]
+) {
+    let bx = mx * 8
+    let by = my * 8
+    if mode == 2 {
+        let top_row = (by - 1) * cw + bx
+        for y in 0..8u64 {
+            let dr = y * 8
+            for x in 0..8u64 { pred[dr + x] = rec_c[top_row + x] }
+        }
+    } else if mode == 1 {
+        for y in 0..8u64 {
+            let lv = rec_c[(by + y) * cw + bx - 1]
+            let dr = y * 8
+            for x in 0..8u64 { pred[dr + x] = lv }
+        }
+    } else if mode == 3 {
+        // Exact ISO/IEC 14496-10 §8.3.4.5 Chroma Plane prediction (mx > 0 && my > 0)
+        let top_row = (by - 1) * cw + bx
+        let h_grad: i32 = 0
+        let v_grad: i32 = 0
+        for k in 0..4u64 {
+            let wt = (k + 1).to_i32()
+            h_grad = h_grad + wt * (rec_c[top_row + 4 + k].to_i32() - rec_c[top_row + 2 - k].to_i32())
+            v_grad = v_grad + wt * (rec_c[(by + 4 + k) * cw + bx - 1].to_i32() - rec_c[(by + 2 - k) * cw + bx - 1].to_i32())
+        }
+        let a = 16 * (rec_c[(by + 7) * cw + bx - 1].to_i32() + rec_c[top_row + 7].to_i32())
+        let b = (17 * h_grad + 16) >> 5
+        let c = (17 * v_grad + 16) >> 5
+        for y in 0..8u64 {
+            let base_y = a + c * (y.to_i32() - 3) + 16
+            let dr = y * 8
+            for x in 0..8u64 {
+                pred[dr + x] = clamp_u8_pix((base_y + b * (x.to_i32() - 3)) >> 5)
+            }
+        }
+    } else {
+        let has_l = mx > 0
+        let has_t = my > 0
+        let top_row = if has_t { (by - 1) * cw + bx } else { 0 }
+        let s_t0: i32 = 0
+        let s_t1: i32 = 0
+        let s_l0: i32 = 0
+        let s_l1: i32 = 0
+        if has_t {
+            for i in 0..4u64 {
+                s_t0 = s_t0 + rec_c[top_row + i].to_i32()
+                s_t1 = s_t1 + rec_c[top_row + 4 + i].to_i32()
+            }
+        }
+        if has_l {
+            for i in 0..4u64 {
+                s_l0 = s_l0 + rec_c[(by + i) * cw + bx - 1].to_i32()
+                s_l1 = s_l1 + rec_c[(by + 4 + i) * cw + bx - 1].to_i32()
+            }
+        }
+        let d00: u8 = if has_l && has_t { ((s_l0 + s_t0 + 4) >> 3).to_u8() }
+            else if has_l { ((s_l0 + 2) >> 2).to_u8() }
+            else if has_t { ((s_t0 + 2) >> 2).to_u8() }
+            else { 128 }
+        let d01: u8 = if has_t { ((s_t1 + 2) >> 2).to_u8() }
+            else if has_l { ((s_l0 + 2) >> 2).to_u8() }
+            else { 128 }
+        let d10: u8 = if has_l { ((s_l1 + 2) >> 2).to_u8() }
+            else if has_t { ((s_t0 + 2) >> 2).to_u8() }
+            else { 128 }
+        let d11: u8 = if has_l && has_t { ((s_l1 + s_t1 + 4) >> 3).to_u8() }
+            else if has_l { ((s_l1 + 2) >> 2).to_u8() }
+            else if has_t { ((s_t1 + 2) >> 2).to_u8() }
+            else { 128 }
+
+        for y in 0..4u64 {
+            for x in 0..4u64 {
+                pred[y * 8 + x] = d00
+                pred[y * 8 + 4 + x] = d01
+                pred[(y + 4) * 8 + x] = d10
+                pred[(y + 4) * 8 + 4 + x] = d11
+            }
+        }
+    }
+}
+
+priv fn mb_sad_16x16(cur: [u8], cur_stride: u64, cx: u64, cy: u64, pred: [u8]) -> i32 {
+    let sad: i32 = 0
+    for y in 0..16u64 {
+        let cr = (cy + y) * cur_stride + cx
+        let pr = y * 16
+        for x in 0..16u64 {
+            let d = cur[cr + x].to_i32() - pred[pr + x].to_i32()
+            sad = sad + (if d < 0 { -d } else { d })
+        }
+    }
+    sad
+}
+
+priv fn mb_sad_8x8(cur: [u8], cur_stride: u64, cx: u64, cy: u64, pred: [u8]) -> i32 {
+    let sad: i32 = 0
+    for y in 0..8u64 {
+        let cr = (cy + y) * cur_stride + cx
+        let pr = y * 8
+        for x in 0..8u64 {
+            let d = cur[cr + x].to_i32() - pred[pr + x].to_i32()
+            sad = sad + (if d < 0 { -d } else { d })
+        }
+    }
+    sad
+}
+
+@export("mp4_begin")
+pub fn mp4_begin(
+    w: i32,
+    h: i32,
+    fps: i32,
+    qp: i32,
+    gop: i32,
+    max_frames: i32,
+    mut rec_buf: [u8],
+    mut rec_meta: [u32]
+) -> i32 {
+    if w < 16 || h < 16 || (w % 16) != 0 || (h % 16) != 0 {
+        return 0
+    }
+    if max_frames < 1 || rec_meta.len() < 16 || rec_buf.len() < 64 {
+        return 0
+    }
+    let safe_fps: u32 = if fps < 1 { 1 } else if fps > 60 { 60 } else { fps.to_u32() }
+    let safe_qp: u32 = if qp < 10 { 10 } else if qp > 42 { 42 } else { qp.to_u32() }
+    let safe_gop: u32 = if gop < 1 { 1 } else if gop > 300 { 300 } else { gop.to_u32() }
+
+    let ftyp_p = Vec.with_capacity<u8>(24)
+    push_tag(mut ftyp_p, 105, 115, 111, 109)
+    push_u32_be(mut ftyp_p, 512)
+    push_tag(mut ftyp_p, 105, 115, 111, 109)
+    push_tag(mut ftyp_p, 105, 115, 111, 50)
+    push_tag(mut ftyp_p, 97, 118, 99, 49)
+    push_tag(mut ftyp_p, 109, 112, 52, 49)
+    let ftyp = wrap_box(102, 116, 121, 112, ftyp_p.view_of())
+    for i in 0..ftyp.len() { rec_buf[i] = ftyp[i] }
+
+    let mdat_start = ftyp.len()
+    write_u32_be_arr(mut rec_buf, mdat_start, 8)
+    rec_buf[mdat_start + 4] = 109
+    rec_buf[mdat_start + 5] = 100
+    rec_buf[mdat_start + 6] = 97
+    rec_buf[mdat_start + 7] = 116
+
+    rec_meta[0] = w.to_u32()
+    rec_meta[1] = h.to_u32()
+    rec_meta[2] = safe_fps
+    rec_meta[3] = 0
+    rec_meta[4] = mdat_start.to_u32()
+    rec_meta[5] = (mdat_start + 8).to_u32()
+    rec_meta[6] = 0
+    rec_meta[7] = max_frames.to_u32()
+    rec_meta[8] = safe_qp
+    rec_meta[9] = safe_gop
+    rec_meta[10] = 0
+    rec_meta[11] = 0
+    rec_meta[12] = 0
+    rec_meta[13] = 0
+    1
+}
+
+@export("mp4_add_frame")
+pub fn mp4_add_frame(
+    rgba: [u8],
+    flip_y: i32,
+    mut rec_buf: [u8],
+    mut rec_meta: [u32],
+    mut rec_sizes: [u32],
+    mut rec_offsets: [u32],
+    mut rec_sync: [u32]
+) -> i32 {
+    if rec_meta.len() < 16 || rec_meta[6] != 0 {
+        return -1
+    }
+    let w = rec_meta[0].to_u64()
+    let h = rec_meta[1].to_u64()
+    let frame_idx = rec_meta[3].to_u64()
+    let max_frames = rec_meta[7].to_u64()
+    if w == 0 || h == 0 || frame_idx >= max_frames || rgba.len() < w * h * 4 {
+        rec_meta[6] = 1
+        return -1
+    }
+    if rec_sizes.len() <= frame_idx || rec_offsets.len() <= frame_idx {
+        rec_meta[6] = 1
+        return -1
+    }
+
+    let cw = w / 2
+    let ch = h / 2
+    let mb_w = w / 16
+    let mb_h = h / 16
+    let qp = rec_meta[8].to_i32()
+    // Apply PPS chroma_qp_index_offset = -4 for noticeably cleaner cyan/gold/obsidian edges!
+    let qpc = QPY_TO_QPC[clamp_i32(qp - 4, 0, 51).to_u64()]
+    let do_flip = flip_y != 0
+
+    // Exact BT.709 limited TV range conversion matching SPS VUI + MP4 colr(nclx)
+    let cur_y = Vec.filled<u8>(w * h, 0)
+    let cur_cb = Vec.filled<u8>(cw * ch, 0)
+    let cur_cr = Vec.filled<u8>(cw * ch, 0)
+    for y in 0..h {
+        let sy = if do_flip { h - 1 - y } else { y }
+        let srow = sy * w * 4
+        let yrow = y * w
+        for x in 0..w {
+            let si = srow + x * 4
+            let r = rgba[si].to_i32()
+            let g = rgba[si + 1].to_i32()
+            let b = rgba[si + 2].to_i32()
+            cur_y[yrow + x] = clamp_u8_pix(16 + ((47 * r + 157 * g + 16 * b + 128) >> 8))
+        }
+    }
+    for cy in 0..ch {
+        let y0 = cy * 2
+        let y1 = y0 + 1
+        let sy0 = if do_flip { h - 1 - y0 } else { y0 }
+        let sy1 = if do_flip { h - 1 - y1 } else { y1 }
+        let r0 = sy0 * w * 4
+        let r1 = sy1 * w * 4
+        let crow = cy * cw
+        for cx in 0..cw {
+            let x0 = cx * 2
+            let i0 = r0 + x0 * 4
+            let i1 = i0 + 4
+            let i2 = r1 + x0 * 4
+            let i3 = i2 + 4
+            let r = (rgba[i0].to_i32() + rgba[i1].to_i32() + rgba[i2].to_i32() + rgba[i3].to_i32() + 2) >> 2
+            let g = (rgba[i0 + 1].to_i32() + rgba[i1 + 1].to_i32() + rgba[i2 + 1].to_i32() + rgba[i3 + 1].to_i32() + 2) >> 2
+            let b = (rgba[i0 + 2].to_i32() + rgba[i1 + 2].to_i32() + rgba[i2 + 2].to_i32() + rgba[i3 + 2].to_i32() + 2) >> 2
+            cur_cb[crow + cx] = clamp_u8_pix(128 + ((-26 * r - 87 * g + 112 * b + 128) >> 8))
+            cur_cr[crow + cx] = clamp_u8_pix(128 + ((112 * r - 102 * g - 10 * b + 128) >> 8))
+        }
+    }
+
+    let rec_y = Vec.filled<u8>(w * h, 128)
+    let rec_cb = Vec.filled<u8>(cw * ch, 128)
+    let rec_cr = Vec.filled<u8>(cw * ch, 128)
+    let sy_nnz = mb_w * 4
+    let sc_nnz = mb_w * 2
+    let cb_nnz_base = sy_nnz * (mb_h * 4)
+    let cr_nnz_base = cb_nnz_base + sc_nnz * (mb_h * 2)
+    let nnz = Vec.filled<u8>(cr_nnz_base + sc_nnz * (mb_h * 2), 0)
+
+    let bw = bw_new(w * h + 4096)
+
+    // IDR slice header with H.264 in-loop deblocking ENABLED (disable_deblocking_filter_idc = 0)
+    bw_ue(mut bw, 0)                      // first_mb_in_slice
+    bw_ue(mut bw, 7)                      // slice_type = 7 (all I)
+    bw_ue(mut bw, 0)                      // pic_parameter_set_id
+    bw_bits(mut bw, 0, 4)                 // frame_num = 0 for IDR
+    let idr_id = rec_meta[11]
+    bw_ue(mut bw, idr_id & 65535)         // idr_pic_id
+    rec_meta[11] = idr_id + 1
+    bw_bit(mut bw, 0)                     // no_output_of_prior_pics_flag
+    bw_bit(mut bw, 0)                     // long_term_reference_flag
+    bw_se(mut bw, qp - 26)                // slice_qp_delta
+    bw_ue(mut bw, 0)                      // disable_deblocking_filter_idc = 0 (ON!)
+    bw_se(mut bw, 0)                      // slice_alpha_c0_offset_div2 = 0
+    bw_se(mut bw, 0)                      // slice_beta_offset_div2 = 0
+
+    let pred_y: [u8; 256] = [0; 256]
+    let best_pred_y: [u8; 256] = [0; 256]
+    let pred_cb: [u8; 64] = [0; 64]
+    let pred_cr: [u8; 64] = [0; 64]
+    let res16: [i32; 16] = [0; 16]
+    let w16: [i32; 16] = [0; 16]
+    let q_y_ac: [i32; 256] = [0; 256]
+    let dq_y_ac: [i32; 256] = [0; 256]
+    let dc_mat: [i32; 16] = [0; 16]
+    let h_dc: [i32; 16] = [0; 16]
+    let q_dc: [i32; 16] = [0; 16]
+    let dq_dc: [i32; 16] = [0; 16]
+    let zz16: [i32; 16] = [0; 16]
+    let zz15: [i32; 15] = [0; 15]
+    let inv16: [i32; 16] = [0; 16]
+    let c_dc: [i32; 4] = [0; 4]
+    let q_cb_dc: [i32; 4] = [0; 4]
+    let dq_cb_dc: [i32; 4] = [0; 4]
+    let q_cr_dc: [i32; 4] = [0; 4]
+    let dq_cr_dc: [i32; 4] = [0; 4]
+    let q_cb_ac: [i32; 64] = [0; 64]
+    let dq_cb_ac: [i32; 64] = [0; 64]
+    let q_cr_ac: [i32; 64] = [0; 64]
+    let dq_cr_ac: [i32; 64] = [0; 64]
+
+    for my in 0..mb_h {
+        let by = my * 16
+        let cby = my * 8
+        for mx in 0..mb_w {
+            let bx = mx * 16
+            let cbx = mx * 8
+
+            // 1. Choose best I_16x16 luma prediction among DC (2), Vertical (0), Horizontal (1), Plane (3)
+            build_i16_pred(rec_y.view_of(), w, mx, my, 2, mut best_pred_y[0..256])
+            let best_mode: u32 = 2
+            let best_sad = mb_sad_16x16(cur_y.view_of(), w, bx, by, best_pred_y[0..256])
+
+            if my > 0 {
+                build_i16_pred(rec_y.view_of(), w, mx, my, 0, mut pred_y[0..256])
+                let s0 = mb_sad_16x16(cur_y.view_of(), w, bx, by, pred_y[0..256])
+                if s0 < best_sad {
+                    best_sad = s0
+                    best_mode = 0
+                    for i in 0..256u64 { best_pred_y[i] = pred_y[i] }
+                }
+            }
+            if mx > 0 {
+                build_i16_pred(rec_y.view_of(), w, mx, my, 1, mut pred_y[0..256])
+                let s1 = mb_sad_16x16(cur_y.view_of(), w, bx, by, pred_y[0..256])
+                if s1 < best_sad {
+                    best_sad = s1
+                    best_mode = 1
+                    for i in 0..256u64 { best_pred_y[i] = pred_y[i] }
+                }
+            }
+            if mx > 0 && my > 0 {
+                build_i16_pred(rec_y.view_of(), w, mx, my, 3, mut pred_y[0..256])
+                let s3 = mb_sad_16x16(cur_y.view_of(), w, bx, by, pred_y[0..256])
+                if s3 < best_sad {
+                    best_sad = s3
+                    best_mode = 3
+                    for i in 0..256u64 { best_pred_y[i] = pred_y[i] }
+                }
+            }
+
+            // 2. Transform + quantize all 16 luma 4x4 blocks
+            let cbp_luma: u32 = 0
+            for blk in 0..16u64 {
+                let ox = blk_x(blk)
+                let oy = blk_y(blk)
+                for py in 0..4u64 {
+                    let sr = (by + oy + py) * w + bx + ox
+                    let pr = (oy + py) * 16 + ox
+                    for px in 0..4u64 {
+                        res16[py * 4 + px] = cur_y[sr + px].to_i32() - best_pred_y[pr + px].to_i32()
+                    }
+                }
+                fwd_dct_4x4(res16[0..16], mut w16[0..16])
+                let raster = (oy / 4) * 4 + (ox / 4)
+                dc_mat[raster] = w16[0]
+                let b_off = blk * 16
+                quant_4x4(w16[0..16], qp, true, mut q_y_ac[b_off..(b_off + 16)], mut dq_y_ac[b_off..(b_off + 16)])
+                q_y_ac[b_off] = 0
+                for k in 1..16u64 {
+                    if q_y_ac[b_off + k] != 0 { cbp_luma = 1 }
+                }
+            }
+
+            fwd_hadamard_4x4(dc_mat[0..16], mut h_dc[0..16])
+            quant_luma_dc(h_dc[0..16], qp, mut q_dc[0..16], mut dq_dc[0..16])
+
+            for blk in 0..16u64 {
+                let ox = blk_x(blk)
+                let oy = blk_y(blk)
+                let raster = (oy / 4) * 4 + (ox / 4)
+                let b_off = blk * 16
+                dq_y_ac[b_off] = dq_dc[raster]
+                inv_dct_4x4(dq_y_ac[b_off..(b_off + 16)], mut inv16[0..16])
+                for py in 0..4u64 {
+                    let dr = (by + oy + py) * w + bx + ox
+                    let pr = (oy + py) * 16 + ox
+                    for px in 0..4u64 {
+                        rec_y[dr + px] = clamp_u8_pix(best_pred_y[pr + px].to_i32() + inv16[py * 4 + px])
+                    }
+                }
+            }
+
+            // 3. Choose best Chroma prediction among DC (0), Horizontal (1), Vertical (2), Plane (3)
+            build_chroma_pred(rec_cb.view_of(), cw, mx, my, 0, mut pred_cb[0..64])
+            build_chroma_pred(rec_cr.view_of(), cw, mx, my, 0, mut pred_cr[0..64])
+            let best_cmode: u32 = 0
+            let best_csad = mb_sad_8x8(cur_cb.view_of(), cw, cbx, cby, pred_cb[0..64])
+                + mb_sad_8x8(cur_cr.view_of(), cw, cbx, cby, pred_cr[0..64])
+
+            let tc_b: [u8; 64] = [0; 64]
+            let tc_r: [u8; 64] = [0; 64]
+            if mx > 0 {
+                build_chroma_pred(rec_cb.view_of(), cw, mx, my, 1, mut tc_b[0..64])
+                build_chroma_pred(rec_cr.view_of(), cw, mx, my, 1, mut tc_r[0..64])
+                let cs = mb_sad_8x8(cur_cb.view_of(), cw, cbx, cby, tc_b[0..64])
+                    + mb_sad_8x8(cur_cr.view_of(), cw, cbx, cby, tc_r[0..64])
+                if cs < best_csad {
+                    best_csad = cs
+                    best_cmode = 1
+                    for i in 0..64u64 { pred_cb[i] = tc_b[i]; pred_cr[i] = tc_r[i] }
+                }
+            }
+            if my > 0 {
+                build_chroma_pred(rec_cb.view_of(), cw, mx, my, 2, mut tc_b[0..64])
+                build_chroma_pred(rec_cr.view_of(), cw, mx, my, 2, mut tc_r[0..64])
+                let cs = mb_sad_8x8(cur_cb.view_of(), cw, cbx, cby, tc_b[0..64])
+                    + mb_sad_8x8(cur_cr.view_of(), cw, cbx, cby, tc_r[0..64])
+                if cs < best_csad {
+                    best_csad = cs
+                    best_cmode = 2
+                    for i in 0..64u64 { pred_cb[i] = tc_b[i]; pred_cr[i] = tc_r[i] }
+                }
+            }
+            if mx > 0 && my > 0 {
+                build_chroma_pred(rec_cb.view_of(), cw, mx, my, 3, mut tc_b[0..64])
+                build_chroma_pred(rec_cr.view_of(), cw, mx, my, 3, mut tc_r[0..64])
+                let cs = mb_sad_8x8(cur_cb.view_of(), cw, cbx, cby, tc_b[0..64])
+                    + mb_sad_8x8(cur_cr.view_of(), cw, cbx, cby, tc_r[0..64])
+                if cs < best_csad {
+                    best_csad = cs
+                    best_cmode = 3
+                    for i in 0..64u64 { pred_cb[i] = tc_b[i]; pred_cr[i] = tc_r[i] }
+                }
+            }
+
+            // 4. Transform + quantize Cb and Cr at boosted qpc
+            let has_cdc = false
+            let has_cac = false
+
+            for cb in 0..4u64 {
+                let ox = (cb & 1) * 4
+                let oy = (cb >> 1) * 4
+                for py in 0..4u64 {
+                    let sr = (cby + oy + py) * cw + cbx + ox
+                    let pr = (oy + py) * 8 + ox
+                    for px in 0..4u64 {
+                        res16[py * 4 + px] = cur_cb[sr + px].to_i32() - pred_cb[pr + px].to_i32()
+                    }
+                }
+                fwd_dct_4x4(res16[0..16], mut w16[0..16])
+                c_dc[cb] = w16[0]
+                let bo = cb * 16
+                quant_4x4(w16[0..16], qpc, true, mut q_cb_ac[bo..(bo + 16)], mut dq_cb_ac[bo..(bo + 16)])
+                q_cb_ac[bo] = 0
+                for k in 1..16u64 { if q_cb_ac[bo + k] != 0 { has_cac = true } }
+            }
+            quant_chroma_dc(c_dc[0..4], qpc, true, mut q_cb_dc[0..4], mut dq_cb_dc[0..4])
+            for k in 0..4u64 { if q_cb_dc[k] != 0 { has_cdc = true } }
+            for cb in 0..4u64 {
+                let ox = (cb & 1) * 4
+                let oy = (cb >> 1) * 4
+                let bo = cb * 16
+                dq_cb_ac[bo] = dq_cb_dc[cb]
+                inv_dct_4x4(dq_cb_ac[bo..(bo + 16)], mut inv16[0..16])
+                for py in 0..4u64 {
+                    let dr = (cby + oy + py) * cw + cbx + ox
+                    let pr = (oy + py) * 8 + ox
+                    for px in 0..4u64 {
+                        rec_cb[dr + px] = clamp_u8_pix(pred_cb[pr + px].to_i32() + inv16[py * 4 + px])
+                    }
+                }
+            }
+
+            for cr in 0..4u64 {
+                let ox = (cr & 1) * 4
+                let oy = (cr >> 1) * 4
+                for py in 0..4u64 {
+                    let sr = (cby + oy + py) * cw + cbx + ox
+                    let pr = (oy + py) * 8 + ox
+                    for px in 0..4u64 {
+                        res16[py * 4 + px] = cur_cr[sr + px].to_i32() - pred_cr[pr + px].to_i32()
+                    }
+                }
+                fwd_dct_4x4(res16[0..16], mut w16[0..16])
+                c_dc[cr] = w16[0]
+                let bo = cr * 16
+                quant_4x4(w16[0..16], qpc, true, mut q_cr_ac[bo..(bo + 16)], mut dq_cr_ac[bo..(bo + 16)])
+                q_cr_ac[bo] = 0
+                for k in 1..16u64 { if q_cr_ac[bo + k] != 0 { has_cac = true } }
+            }
+            quant_chroma_dc(c_dc[0..4], qpc, true, mut q_cr_dc[0..4], mut dq_cr_dc[0..4])
+            for k in 0..4u64 { if q_cr_dc[k] != 0 { has_cdc = true } }
+            for cr in 0..4u64 {
+                let ox = (cr & 1) * 4
+                let oy = (cr >> 1) * 4
+                let bo = cr * 16
+                dq_cr_ac[bo] = dq_cr_dc[cr]
+                inv_dct_4x4(dq_cr_ac[bo..(bo + 16)], mut inv16[0..16])
+                for py in 0..4u64 {
+                    let dr = (cby + oy + py) * cw + cbx + ox
+                    let pr = (oy + py) * 8 + ox
+                    for px in 0..4u64 {
+                        rec_cr[dr + px] = clamp_u8_pix(pred_cr[pr + px].to_i32() + inv16[py * 4 + px])
+                    }
+                }
+            }
+
+            let cbp_chroma: u32 = if has_cac { 2 } else if has_cdc { 1 } else { 0 }
+
+            let mb_type = 1 + best_mode + 4 * cbp_chroma + 12 * cbp_luma
+            bw_ue(mut bw, mb_type)
+            bw_ue(mut bw, best_cmode)
+            bw_se(mut bw, 0)
+
+            let nc_dc = compute_nc(nnz.view_of(), 0, sy_nnz, mx * 4, my * 4)
+            for k in 0..16u64 { zz16[k] = q_dc[ZIGZAG_4X4[k]] }
+            let _ = cavlc_encode_block(mut bw, zz16[0..16], 16, nc_dc)
+
+            if cbp_luma == 1 {
+                for blk in 0..16u64 {
+                    let ox4 = blk_x(blk) / 4
+                    let oy4 = blk_y(blk) / 4
+                    let nc = compute_nc(nnz.view_of(), 0, sy_nnz, mx * 4 + ox4, my * 4 + oy4)
+                    let b_off = blk * 16
+                    for k in 0..15u64 { zz15[k] = q_y_ac[b_off + ZIGZAG_4X4[k + 1]] }
+                    let tc = cavlc_encode_block(mut bw, zz15[0..15], 15, nc)
+                    nnz[(my * 4 + oy4) * sy_nnz + (mx * 4 + ox4)] = tc.to_u8()
+                }
+            } else {
+                for r in 0..4u64 {
+                    for c in 0..4u64 { nnz[(my * 4 + r) * sy_nnz + (mx * 4 + c)] = 0 }
+                }
+            }
+
+            if cbp_chroma >= 1 {
+                let _ = cavlc_encode_block(mut bw, q_cb_dc[0..4], 4, -1)
+                let _ = cavlc_encode_block(mut bw, q_cr_dc[0..4], 4, -1)
+            }
+
+            if cbp_chroma == 2 {
+                for cb in 0..4u64 {
+                    let ox2 = cb & 1
+                    let oy2 = cb >> 1
+                    let nc = compute_nc(nnz.view_of(), cb_nnz_base, sc_nnz, mx * 2 + ox2, my * 2 + oy2)
+                    let bo = cb * 16
+                    for k in 0..15u64 { zz15[k] = q_cb_ac[bo + ZIGZAG_4X4[k + 1]] }
+                    let tc = cavlc_encode_block(mut bw, zz15[0..15], 15, nc)
+                    nnz[cb_nnz_base + (my * 2 + oy2) * sc_nnz + (mx * 2 + ox2)] = tc.to_u8()
+                }
+                for cr in 0..4u64 {
+                    let ox2 = cr & 1
+                    let oy2 = cr >> 1
+                    let nc = compute_nc(nnz.view_of(), cr_nnz_base, sc_nnz, mx * 2 + ox2, my * 2 + oy2)
+                    let bo = cr * 16
+                    for k in 0..15u64 { zz15[k] = q_cr_ac[bo + ZIGZAG_4X4[k + 1]] }
+                    let tc = cavlc_encode_block(mut bw, zz15[0..15], 15, nc)
+                    nnz[cr_nnz_base + (my * 2 + oy2) * sc_nnz + (mx * 2 + ox2)] = tc.to_u8()
+                }
+            } else {
+                for r in 0..2u64 {
+                    for c in 0..2u64 {
+                        nnz[cb_nnz_base + (my * 2 + r) * sc_nnz + (mx * 2 + c)] = 0
+                        nnz[cr_nnz_base + (my * 2 + r) * sc_nnz + (mx * 2 + c)] = 0
+                    }
+                }
+            }
+        }
+    }
+
+    bw_trailing_bits(mut bw)
+    let ebsp = encode_nal_ebsp(0x65, bw.buf.view_of())
+    let nal_len = ebsp.len()
+    let sample_size = 4 + nal_len
+
+    let pos = rec_meta[5].to_u64()
+    let moov_reserve = 2048 + max_frames * 12
+    if pos + sample_size + moov_reserve > rec_buf.len() {
+        rec_meta[6] = 1
+        return -1
+    }
+
+    write_u32_be_arr(mut rec_buf, pos, nal_len.to_u32())
+    for i in 0..nal_len { rec_buf[pos + 4 + i] = ebsp[i] }
+
+    rec_offsets[frame_idx] = pos.to_u32()
+    rec_sizes[frame_idx] = sample_size.to_u32()
+    let sync_i = rec_meta[12].to_u64()
+    if sync_i < rec_sync.len() {
+        rec_sync[sync_i] = (frame_idx + 1).to_u32()
+        rec_meta[12] = (sync_i + 1).to_u32()
+    }
+    rec_meta[3] = (frame_idx + 1).to_u32()
+    rec_meta[5] = (pos + sample_size).to_u32()
+    (frame_idx + 1).to_i32()
+}
+
+@export("mp4_finish")
+pub fn mp4_finish(
+    mut rec_buf: [u8],
+    mut rec_meta: [u32],
+    rec_sizes: [u32],
+    rec_offsets: [u32],
+    rec_sync: [u32]
+) -> i32 {
+    if rec_meta.len() < 16 { return 0 }
+    let frame_count = rec_meta[3]
+    if frame_count == 0 { return 0 }
+    let mdat_start = rec_meta[4].to_u64()
+    let pos = rec_meta[5].to_u64()
+    write_u32_be_arr(mut rec_buf, mdat_start, (pos - mdat_start).to_u32())
+
+    let moov = build_moov(
+        rec_meta[0], rec_meta[1], rec_meta[2],
+        frame_count, rec_sizes, rec_offsets,
+        rec_sync, rec_meta[12]
+    )
+    if pos + moov.len() > rec_buf.len() { return 0 }
+    for i in 0..moov.len() { rec_buf[pos + i] = moov[i] }
+    let total = pos + moov.len()
+    rec_meta[5] = total.to_u32()
+    total.to_i32()
+}
+
+@export("mp4_bytes_used")
+pub fn mp4_bytes_used(rec_meta: [u32]) -> i32 {
+    if rec_meta.len() < 16 { return 0 }
+    rec_meta[5].to_i32()
+}

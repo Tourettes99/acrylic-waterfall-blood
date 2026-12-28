@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Acrylic Waterfall — Blood WASM Fluid Simulation</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <canvas id="gl-canvas"></canvas>
+
+  <div id="cursor-ring" aria-hidden="true"></div>
+
+  <header id="hud-top-left" class="glass hud-chrome">
+    <span class="engine-dot"></span>
+    <span class="brand">ACRYLIC WATERFALL</span>
+    <span class="sep"></span>
+    <span class="meta">Blood WASM</span>
+    <span class="sep"></span>
+    <span id="fps-readout" class="meta mono">-- fps</span>
+  </header>
+
+  <div id="hud-top-right" class="hud-chrome">
+    <button id="btn-record" class="glass icon-btn rec-btn" title="Record HQ H.264 MP4 via Blood WASM (V)">
+      <span class="rec-dot"></span>
+      <span id="rec-label">Record MP4</span>
+    </button>
+    <button id="btn-torch" class="glass icon-btn" title="Torch cells across waterfall (T)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 2c.7 3.2 4.5 5.2 4.5 9.2a4.5 4.5 0 0 1-9 0c0-2.1 1.2-3.9 2.3-5.2.3 1.4 1.1 2.2 1.8 2.2-.3-2.2.1-4.1.4-6.2Z"/>
+        <path d="M12 14v8"/>
+      </svg>
+      <span>Torch</span>
+    </button>
+    <button id="btn-pause" class="glass icon-btn" title="Pause / Resume (Space)">
+      <svg id="icon-pause" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+        <line x1="9" y1="6" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="18"/>
+      </svg>
+      <svg id="icon-play" class="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
+        <polygon points="8,5 19,12 8,19"/>
+      </svg>
+    </button>
+    <button id="btn-reset" class="glass icon-btn" title="Fresh cascade (R)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><polyline points="3 3 3 8 8 8"/>
+      </svg>
+    </button>
+    <button id="btn-snap" class="glass icon-btn" title="Save snapshot PNG">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 8h3l2-3h6l2 3h3a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2Z"/>
+        <circle cx="12" cy="13.5" r="3.5"/>
+      </svg>
+    </button>
+    <button id="btn-settings" class="glass icon-btn" title="Studio controls">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/>
+        <circle cx="9" cy="7" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="11" cy="17" r="2" fill="currentColor"/>
+      </svg>
+    </button>
+  </div>
+
+  <div id="gesture-hint" class="hud-chrome">
+    Drag to stir · Right-drag swirl · Shift-drag knife · Double-click torch · V record MP4 · H hide UI
+  </div>
+
+  <nav id="hud-dock" class="glass hud-chrome" aria-label="Simulation controls">
+    <div class="dock-group" role="group" aria-label="Gesture mode">
+      <button class="tool-btn active" data-mode="1" title="Stir & pull ribbons (Left drag)">Stir</button>
+      <button class="tool-btn" data-mode="2" title="Dirty-pour concentric rings (Alt drag)">Pour</button>
+      <button class="tool-btn" data-mode="3" title="Marble swirl vortex (Right drag)">Swirl</button>
+      <button class="tool-btn" data-mode="4" title="Palette knife scraper (Shift drag)">Knife</button>
+    </div>
+
+    <div class="dock-divider"></div>
+
+    <div class="dock-group palettes" role="group" aria-label="Color palettes">
+      <button class="swatch active" data-palette="0" title="Ocean Abyss (1)" style="--sw: linear-gradient(135deg,#05102e,#089dad,#80e0db,#edd261);"></button>
+      <button class="swatch" data-palette="1" title="Molten Obsidian (2)" style="--sw: linear-gradient(135deg,#0a0a0e,#b84f1a,#f0ba42,#f5ebd1);"></button>
+      <button class="swatch" data-palette="2" title="Sunset Coral (3)" style="--sw: linear-gradient(135deg,#2e0a33,#b81954,#f24d3d,#fc9e6b);"></button>
+      <button class="swatch" data-palette="3" title="Iridescent Galaxy (4)" style="--sw: linear-gradient(135deg,#08081c,#8424d1,#0fbde6,#f242ad);"></button>
+      <button class="swatch" data-palette="4" title="Botanical Jade (5)" style="--sw: linear-gradient(135deg,#05211a,#0f5c45,#2e9e75,#d9b34d);"></button>
+      <button class="swatch" data-palette="5" title="Nordic Frost (6)" style="--sw: linear-gradient(135deg,#0f1c33,#2e618f,#73b5d1,#f7faff);"></button>
+      <label class="custom-color-wrap" title="Custom pour pigment (used with Pour tool)">
+        <input type="color" id="custom-color" value="#f5b841" />
+        <span class="custom-ring"></span>
+      </label>
+    </div>
+  </nav>
+
+  <aside id="studio-panel" class="glass hud-chrome collapsed" aria-label="Studio settings">
+    <div class="panel-header">
+      <span>STUDIO PHYSICS</span>
+      <button id="btn-close-panel" class="close-btn" title="Close">×</button>
+    </div>
+
+    <div class="panel-section">
+      <div class="control-row">
+        <label for="s-flow">Flow Speed</label>
+        <span id="v-flow" class="mono">1.00</span>
+      </div>
+      <input id="s-flow" type="range" min="0.15" max="2.4" step="0.05" value="1.0" />
+
+      <div class="control-row">
+        <label for="s-visc">Viscosity</label>
+        <span id="v-visc" class="mono">0.46</span>
+      </div>
+      <input id="s-visc" type="range" min="0.05" max="0.95" step="0.01" value="0.46" />
+
+      <div class="control-row">
+        <label for="s-cells">Silicone Cells</label>
+        <span id="v-cells" class="mono">0.62</span>
+      </div>
+      <input id="s-cells" type="range" min="0.0" max="1.0" step="0.02" value="0.62" />
+
+      <div class="control-row">
+        <label for="s-swirl">Swirl / Vorticity</label>
+        <span id="v-swirl" class="mono">1.05</span>
+      </div>
+      <input id="s-swirl" type="range" min="0.0" max="2.2" step="0.05" value="1.05" />
+
+      <div class="control-row">
+        <label for="s-freq">Ribbon Density</label>
+        <span id="v-freq" class="mono">1.00</span>
+      </div>
+      <input id="s-freq" type="range" min="0.5" max="2.0" step="0.05" value="1.0" />
+
+      <div class="control-row">
+        <label for="s-brush">Brush Radius</label>
+        <span id="v-brush" class="mono">0.085</span>
+      </div>
+      <input id="s-brush" type="range" min="0.03" max="0.22" step="0.005" value="0.085" />
+    </div>
+
+    <div class="panel-divider"></div>
+
+    <div class="panel-section">
+      <div class="control-row">
+        <label for="s-gloss">Wet Clearcoat</label>
+        <span id="v-gloss" class="mono">1.00</span>
+      </div>
+      <input id="s-gloss" type="range" min="0.2" max="1.8" step="0.05" value="1.0" />
+
+      <div class="control-row">
+        <label for="s-relief">Paint Relief</label>
+        <span id="v-relief" class="mono">1.15</span>
+      </div>
+      <input id="s-relief" type="range" min="0.3" max="2.4" step="0.05" value="1.15" />
+
+      <div class="control-row">
+        <label for="s-mica">Metallic Mica</label>
+        <span id="v-mica" class="mono">1.00</span>
+      </div>
+      <input id="s-mica" type="range" min="0.0" max="2.0" step="0.05" value="1.0" />
+
+      <label class="toggle-row">
+        <span>Continuous Top Pour</span>
+        <input id="t-pour" type="checkbox" checked />
+      </label>
+
+      <label class="toggle-row">
+        <span>Use Custom Pour Color</span>
+        <input id="t-custom" type="checkbox" />
+      </label>
+    </div>
+
+    <div class="panel-divider"></div>
+
+    <div class="panel-section">
+      <div class="control-row">
+        <label for="sel-res">Physics Grid (WASM)</label>
+      </div>
+      <select id="sel-res">
+        <option value="240x144">240 × 144 — Ultra Fast</option>
+        <option value="320x192" selected>320 × 192 — Sharp &amp; Fast</option>
+        <option value="384x224">384 × 224 — Ultra Detail</option>
+      </select>
+
+      <div class="control-row">
+        <label for="sel-rec-res">Blood H.264 CAVLC Resolution</label>
+      </div>
+      <select id="sel-rec-res">
+        <option value="512x288">512 × 288 — Max FPS</option>
+        <option value="640x368" selected>640 × 368 — Crisp</option>
+        <option value="800x448">800 × 448 — HD</option>
+        <option value="960x544">960 × 544 — qHD</option>
+      </select>
+
+      <div class="control-row">
+        <label for="sel-rec-fps">Recording FPS</label>
+      </div>
+      <select id="sel-rec-fps">
+        <option value="24">24 fps — Cinema</option>
+        <option value="30">30 fps — Smooth</option>
+        <option value="60" selected>60 fps — Max Fluidity</option>
+      </select>
+
+      <div class="control-row">
+        <label for="sel-rec-qp">H.264 Quality (QP)</label>
+      </div>
+      <select id="sel-rec-qp">
+        <option value="16">QP 16 — Near-Lossless</option>
+        <option value="20" selected>QP 20 — Sharp Studio</option>
+        <option value="26">QP 26 — Compact</option>
+      </select>
+    </div>
+
+    <div id="engine-stats" class="panel-foot mono">
+      wasm: loading...
+    </div>
+  </aside>
+
+  <div id="mp4-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Recorded MP4 preview">
+    <div class="modal-card glass">
+      <div class="modal-header">
+        <div>
+          <div class="modal-title">BLOOD H.264 HQ RECORDING</div>
+          <div id="mp4-meta" class="modal-sub mono">H.264 CAVLC · BT.709 · Deblocked · ready</div>
+        </div>
+        <button id="btn-mp4-close" class="close-btn" title="Close (Esc)">×</button>
+      </div>
+      <video id="mp4-video" controls autoplay loop muted playsinline></video>
+      <div class="modal-actions">
+        <button id="btn-mp4-discard" class="action-btn ghost">Discard</button>
+        <button id="btn-mp4-download" class="action-btn primary">Download .mp4</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="boot-overlay">
+    <div class="boot-card glass">
+      <div class="spinner"></div>
+      <div id="boot-msg">Initializing Blood WASM physics engine…</div>
+    </div>
+  </div>
+
+  <script type="module" src="./main.js?v=2"></script>
+</body>
+</html>
