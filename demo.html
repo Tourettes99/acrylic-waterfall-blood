@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Acrylic Waterfall — 2-Minute Fluid Demo</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      background: radial-gradient(circle at 20% 10%, #10192b 0%, #07090f 55%, #040508 100%);
+      color: #f3f6fb;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 28px 20px 44px;
+    }
+    .wrap { width: 100%; max-width: 1000px; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .title {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      font-size: 16px;
+    }
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: #5be2dc;
+      box-shadow: 0 0 12px #5be2dc;
+    }
+    .sub { font-size: 13px; color: rgba(255,255,255,0.68); margin-top: 4px; }
+    .actions { display: flex; gap: 10px; flex-wrap: wrap; }
+    .btn {
+      text-decoration: none;
+      padding: 9px 15px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      border: 1px solid rgba(255,255,255,0.16);
+      background: rgba(255,255,255,0.06);
+      color: #eef3fa;
+      transition: background 0.15s ease, transform 0.15s ease;
+    }
+    .btn:hover { background: rgba(255,255,255,0.12); transform: translateY(-1px); }
+    .btn.primary {
+      background: linear-gradient(135deg, #0ea5b7, #5be2dc);
+      color: #051018;
+      border-color: transparent;
+    }
+    .player-card {
+      background: rgba(255,255,255,0.04);
+      border: 1px solid rgba(255,255,255,0.12);
+      border-radius: 16px;
+      overflow: hidden;
+      box-shadow: 0 24px 80px rgba(0,0,0,0.55);
+    }
+    video {
+      width: 100%;
+      display: block;
+      background: #000;
+      aspect-ratio: 16 / 9;
+    }
+    .chapters {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 10px;
+      margin-top: 16px;
+    }
+    .chap {
+      text-align: left;
+      cursor: pointer;
+      padding: 11px 14px;
+      border-radius: 12px;
+      border: 1px solid rgba(255,255,255,0.1);
+      background: rgba(255,255,255,0.04);
+      color: inherit;
+      font: inherit;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    .chap:hover { background: rgba(255,255,255,0.09); border-color: rgba(91,226,220,0.5); }
+    .chap .time { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; color: #5be2dc; }
+    .chap .name { font-size: 14px; font-weight: 600; margin-top: 2px; }
+    .chap .desc { font-size: 12px; color: rgba(255,255,255,0.62); margin-top: 2px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <div class="title"><span class="dot"></span>ACRYLIC WATERFALL — 2-MINUTE DEMO</div>
+        <div class="sub">Blood WASM 320×192 fluid engine · WebGL2 clearcoat shader · 960×540 · 30 fps · BT.709</div>
+      </div>
+      <div class="actions">
+        <a class="btn primary" href="./web/">Launch Live Simulation</a>
+        <a class="btn" href="./media/acrylic-waterfall-demo.mp4" download>Download MP4</a>
+        <a class="btn" href="https://github.com/Tourettes99/acrylic-waterfall-blood">GitHub Repo</a>
+      </div>
+    </header>
+
+    <div class="player-card">
+      <video id="demo" controls playsinline preload="metadata" poster="./media/preview.jpg" src="./media/acrylic-waterfall-demo.mp4"></video>
+    </div>
+
+    <div class="chapters">
+      <button class="chap" data-t="0"><div class="time">0:00</div><div class="name">Ocean Abyss</div><div class="desc">Stir &amp; Silicone Torch Cells</div></button>
+      <button class="chap" data-t="20"><div class="time">0:20</div><div class="name">Molten Obsidian</div><div class="desc">Swirl Vortices &amp; Copper Marble</div></button>
+      <button class="chap" data-t="40"><div class="time">0:40</div><div class="name">Sunset Coral</div><div class="desc">Palette Knife Scraping &amp; Ridges</div></button>
+      <button class="chap" data-t="60"><div class="time">1:00</div><div class="name">Iridescent Galaxy</div><div class="desc">Concentric Dirty Pour Rings</div></button>
+      <button class="chap" data-t="80"><div class="time">1:20</div><div class="name">Botanical Jade</div><div class="desc">Diagonal Knife Ribbons &amp; Swirl</div></button>
+      <button class="chap" data-t="100"><div class="time">1:40</div><div class="name">Nordic Frost</div><div class="desc">Custom Metallic Gold Pour Finale</div></button>
+    </div>
+  </div>
+  <script>
+    const v = document.getElementById("demo");
+    document.querySelectorAll(".chap").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        v.currentTime = Number(btn.dataset.t);
+        v.play().catch(() => {});
+      });
+    });
+  </script>
+</body>
+</html>

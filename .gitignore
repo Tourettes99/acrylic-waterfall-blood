@@ -6,6 +6,7 @@ engine/.blood/
 *.mp4
 *.png
 
-# Keep the published demo video & poster in the repository
+# Keep the published demo video & previews in the repository
 !media/*.mp4
 !media/*.jpg
+!media/*.gif

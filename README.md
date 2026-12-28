@@ -4,9 +4,13 @@ An interactive full-screen acrylic paint pouring waterfall simulation whose **fl
 
 ## 2-Minute Fluid Demo Video
 
-[![Acrylic Waterfall 2-minute demo preview](./media/preview.jpg)](./media/acrylic-waterfall-demo.mp4)
+[![Acrylic Waterfall animated highlight reel](./media/preview.gif)](https://tourettes99.github.io/acrylic-waterfall-blood/demo.html)
 
-**[▶ Watch / Download full 2-minute demo (`media/acrylic-waterfall-demo.mp4`)](./media/acrylic-waterfall-demo.mp4)** — `960×540` qHD · `30 fps` · `H.264 (BT.709)` · `7.51 MB` · captured live from the Blood WASM `320×192` engine & WebGL2 clearcoat shader:
+- **[▶ Watch full 2-minute video in browser (with chapter jump buttons)](https://tourettes99.github.io/acrylic-waterfall-blood/demo.html)**
+- **[🎨 Launch the live interactive simulation in browser](https://tourettes99.github.io/acrylic-waterfall-blood/web/)**
+- **[⬇ Download `media/acrylic-waterfall-demo.mp4` (`960×540` · `30 fps` · `7.51 MB`)](https://github.com/Tourettes99/acrylic-waterfall-blood/raw/main/media/acrylic-waterfall-demo.mp4)**
+
+*(GitHub's `/blob/` code viewer shows "files that are this big" for binary MP4s, so use the playable GitHub Pages link above to stream it directly in your browser.)*
 
 - **`0:00`** — **Ocean Abyss** · Stir & Silicone Torch Cells
 - **`0:20`** — **Molten Obsidian** · Swirl Vortices & Copper Marble
